@@ -26,6 +26,37 @@ the resolved environment; run `pip show <pkg>` for the exact installed version/l
 All of the above are permissive (BSD/MIT/Apache/HPND) and impose no copyleft obligation on
 SMILE MSI or on works that depend on it.
 
+## Adapted source code (ported into SMILE MSI)
+
+These are not dependencies: parts of their source were ported into `smile_msi` and keep their
+original notices.
+
+| Project | Where | License | Copyright |
+|---|---|---|---|
+| **EUCLID** (La Manno lab, EPFL) — https://github.com/lamanno-epfl/EUCLID | `smile_msi/euclid.py` (lipizone pipeline: seeded NMF, recursive EUCLID clustering, label transfer, atlas colours, feature selection) | BSD 3-Clause | Copyright (c) 2025, EUCLID. All rights reserved. |
+| **backSPIN** (as shipped in EUCLID) | `smile_msi/backspin.py` (SPIN sort, backSPIN two-way split) | BSD-style (2 conditions; notice kept in the file header) | Copyright (c) 2015, Amit Zeisel, Gioele La Manno and Sten Linnarsson. All rights reserved. |
+
+EUCLID's BSD 3-Clause terms: redistribution in source or binary form must retain the copyright
+notice above, this list of conditions and the disclaimer below; the name of the copyright holder
+and its contributors may not be used to endorse or promote products derived from this software
+without prior written permission. THE SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO
+EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+THE POSSIBILITY OF SUCH DAMAGE. The full texts are in `licenses/EUCLID-BSD-3-Clause.txt` and in
+the header of `smile_msi/backspin.py`.
+
+EUCLID's optional accelerators are used when installed and never required: `xgboost`
+(Apache-2.0), `leidenalg` (GPL-3.0) with `python-igraph` (GPL-2.0-or-later), `openTSNE`
+(BSD-3-Clause). None is a dependency or bundled; without them SMILE MSI uses scikit-learn's
+gradient boosting, its own Louvain optimiser and scikit-learn's t-SNE. Harmony is implemented in
+`smile_msi/euclid.py` from the published algorithm (Korsunsky et al. 2019); no `harmonypy` code
+is used.
+
 ## Optional desktop GUI (`pip install smile_msi[gui]`)
 
 | Package | License | SPDX |

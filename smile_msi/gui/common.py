@@ -2461,10 +2461,18 @@ class RangeSliderField(QtWidgets.QWidget):
         self.editingFinished.emit(lo, hi)
 
 
+SORT_ROLE = QtCore.Qt.UserRole + 6
+FULL_TEXT_ROLE = QtCore.Qt.UserRole + 7
+
+
 class _SortItem(QtWidgets.QTableWidgetItem):
     """Table cell that sorts numerically when its text is a number, else lexically —
-    so clicking a column header sorts m/z, ppm, AUC, etc. by value."""
+    so clicking a column header sorts m/z, ppm, AUC, etc. by value. A numeric SORT_ROLE
+    value wins over the text, so a rounded display still sorts by the raw value."""
     def __lt__(self, other):
+        a, b = self.data(SORT_ROLE), other.data(SORT_ROLE)
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            return a < b
         try:                                              # tolerate thousands commas + a trailing %
             return (float(self.text().replace(",", "").rstrip("%"))
                     < float(other.text().replace(",", "").rstrip("%")))
@@ -2661,6 +2669,9 @@ def _item_text(item, col=None):
     in the checkbox, so copying them as an empty string loses a column."""
     if item is None:
         return ""
+    full = item.data(FULL_TEXT_ROLE) if col is None else item.data(col, FULL_TEXT_ROLE)
+    if full is not None:
+        return str(full)
     txt = item.text() if col is None else item.text(col)
     if txt:
         return txt

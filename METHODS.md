@@ -297,3 +297,198 @@ Optional/heavy dependencies (`metaspace2020`, `scikit-image`/`SimpleITK`, `cellp
 a clear install error — never a silent fallback** (`THIRD_PARTY_LICENSES.md`; pyproject extras
 `metaspace` / `register` / `cells` / `viz3d` / `spatialomics`). Batch correction (plan 01) is
 documented in §5.
+
+## N-glycan composition analysis (2026-09-11, plan 26)
+
+**Annotation (`glycan.py` → `match.py`).** Released N-glycans are matched as residue-count
+compositions (Hex, HexNAc, dHex, NeuAc, NeuGc, HexA, Sulf, Phos; free reducing end +H₂O) enumerated
+under the standard mammalian N-glycan constraints (chitobiose core; fucose ≤ antennae + 1; sialic
+acids ≤ Gal-capped antennae; Gal ≤ antennae, +α-Gal in non-primates; sulfate ≤ HexA + 1; Man-6-P on
+Man₅₋₉ only) — the GlycoMod composition rules (Cooper, Gasteiger & Packer 2001, *Proteomics*
+1:340, doi:10.1002/1615-9861(200102)1:2<340::AID-PROT340>3.0.CO;2-B) as used by the on-tissue
+MALDI N-glycan imaging literature (Powers et al. 2014, *PLoS ONE* 9:e106255,
+doi:10.1371/journal.pone.0106255; Drake et al. 2017, *Adv. Cancer Res.* 134:85,
+doi:10.1016/bs.acr.2016.11.009). Adducts: [M+Na]⁺/[M+K]⁺ (positive), [M−H]⁻/[M−2H]²⁻ (negative,
+the latter gated by the composition's acidic-site count). Sialic-acid stabilisation chemistries
+(ethyl esterification / amidation / dimethylamidation; linkage-specific α2,6-ester + α2,3-amide
+splitting) follow Reiding et al. 2014 (*Anal. Chem.* 86:5784, doi:10.1021/ac500335t) and Holst
+et al. 2016 (*Anal. Chem.* 88:5904, doi:10.1021/acs.analchem.6b00819). Isotope patterns, MSM
+re-ranking and target–decoy FDR are the lipid ones (§4), applied to the glycan formulas.
+
+**Class assignment is a composition heuristic, not a structure.** (Hex = h, HexNAc = n): n = 2 →
+paucimannose (h ≤ 3) or oligomannose (4 ≤ h ≤ 9; 10–12 glucosylated); n ≥ 3 → complex when
+h ≤ n + 1, hybrid when h > n + 1 (or n = 3, h ≥ 5). Compositions consistent with more than one
+class (Hex₃HexNAc₃, Hex₅HexNAc₄, Hex₆HexNAc₄) carry the alternatives explicitly; antennae and
+galactoses are reported as bounds (`antennae_max`, `galactoses_min`); the HNK-1 epitope
+(HSO₃-3GlcAβ1-3Galβ1-4GlcNAc-; Yamamoto et al. 2002, *J. Biol. Chem.* 277:27227) is reported as a
+*candidate* when HexA and sulfate co-occur on a hybrid/complex composition. Linkage, branch
+position and bisection are not inferred — they need MS/MS, exoglycosidase arrays or CCS
+(Varki et al., *Essentials of Glycobiology*, 4th ed. 2022, ch. 9).
+
+**Readouts.** *Trait indices* are intensity-weighted shares of the summed glycan signal
+(oligomannose / paucimannose / hybrid / complex fractions; processing index = complex /
+(oligomannose + complex); mean mannose = Σh·I / ΣI over Man₅₋₉; fucosylation / sialylation
+indices, sialic acids per antenna, galactosylation index, antennarity, HNK-1 / sulfation /
+glucuronyl / α-Gal / Man-6-P fractions). *Flux ratios* are log₂(product / substrate) along the
+edges of the N-glycan processing pathway (glucosidase I/II, MAN1, MGAT1, MAN2, MGAT2, MGAT4/5,
+FUT8, B4GALT, ST3/ST6GAL, B3GAT1/2 → CHST10 for HNK-1, GGTA1, HEXB / MAN2B for the paucimannose
+route, GNPTAB for Man-6-P) plus multi-step branch ratios (Man₅/Man₉ …), with a pseudocount of 1 %
+of the row's glycan signal; features mapping to the same composition are summed. *Stage fractions*
+partition the signal by the latest pathway step a composition requires. Per group they are
+summarised by the median (or mean); A-vs-B they are tested per readout with the exact rank-based
+AUC and the chosen test (§6), across ROI replicates when replicate ids are given, with one BH pass
+over the readouts; a flux column reports the difference of logged ratios (`delta`) instead of a
+fold change. Cohort tables (`cohort.batch_feature_table` / `pseudobulk_table`) get the same
+readouts per sample via `glycan.cohort_readouts`.
+
+
+## Lipizones — hierarchical lipid territories (2026-09-25, plan 27)
+
+**Idea.** *Lipizones* are the lipid-defined territories of the spatial lipid atlas of the mouse
+brain (Fusar Bassini et al., La Manno and D'Angelo labs, EPFL; bioRxiv 2025.10.13.682018, the
+manuscript linked from the EUCLID repository; confirm the final title and journal before citing).
+There, membrane-lipid heterogeneity across MALDI-MSI pixels clusters into a *tree* of territories
+that partly mirrors cell-type territories and also captures axon terminals far from their cell
+bodies. Two methods build the tree. `method="euclid"` (default, `euclid.py`) ports the atlas
+authors' own code, EUCLID (next subsection). `method="bisect"` (the rest of this section) is an
+independent, lighter implementation. Neither reproduces the atlas' uMAIA normalization or its
+anatomical registration.
+
+### EUCLID method (`euclid.py`, `backspin.py`)
+
+Ported from EUCLID (https://github.com/lamanno-epfl/EUCLID, v0.0.6, BSD-3-Clause): `embedding.py`
+(seeded NMF, Harmony, reconstruction, t-SNE), `clustering.py` (`learn_euclid_clustering`,
+`apply_euclid_clustering`, `assign_cluster_colors`), `preprocessing.py` (automatic
+`feature_selection`) and `backSPIN.py` (Zeisel et al. 2015, *Science* 347:1138,
+doi:10.1126/science.aaa1934). Defaults are the tutorial's `learn_euclid_clustering` call.
+
+* **Input.** The per-pixel normalized feature matrix (TIC by default) on native scale, restricted
+  to lipid-bearing tissue (`tissue_scope`). EUCLID's input is uMAIA-normalized intensities.
+* **Seeded NMF.** Absolute Pearson correlations between lipids form a weighted graph. Communities
+  are found at 100 resolutions γ in [0.8, 1.5]; the γ maximizing `Q^0.7 · log(C + 1)` (Q =
+  modularity at γ = 1, C = communities) is kept. Each community's most central lipid (lowest mean
+  `1 − |r|` to its members) seeds one factor: `W₀` = its intensities, `H₀` = its correlation row
+  with negatives set to 0; scikit-learn NMF (`init="custom"`) refines them, and the re-solved
+  `transform` output is carried forward, as in EUCLID. Communities come from Leiden (`leidenalg`,
+  RB-configuration, as scanpy calls it) when installed, else a Louvain optimizer of the same
+  resolution-scaled modularity (Blondel et al. 2008, doi:10.1088/1742-5468/2008/10/P10008).
+* **Harmony** (Korsunsky et al. 2019, *Nat. Methods* 16:1289, doi:10.1038/s41592-019-0619-0),
+  implemented from the published algorithm (soft k-means with diversity penalty θ = 2, σ = 0.1,
+  per-cluster ridge mixture-of-experts correction λ = 1, K = min(N/30, 100), up to 20 rounds),
+  corrects the NMF embedding across sections when there are two or more. The corrected embedding
+  times the loadings, shifted to be positive, is the matrix the tree clusters on.
+* **Recursive cuts.** At a node: stop below `min_voxels` (150) or at the level cap (six levels).
+  Otherwise a local seeded NMF; factors ranked by `−var_of_vars/2 + mean_of_vars` over sections
+  (each term divided by its mean); factor combinations tried in turn (all factors first, up to
+  20). For a combination, k-means (K = 60, seed 230598) runs on `[standardized local factors,
+  parent's local factors / 1.5, standardized global embedding / 2]`; the 60 centroids' lipid
+  profiles, standardized per lipid, are SPIN-sorted and cut by backSPIN at the break point that
+  maximizes the mean within-block correlation (declined below 1.15 × the overall mean). The cut
+  is accepted when (i) a child exceeds 150 pixels, (ii) more than 2 lipids differ between the
+  children — two-sided Mann–Whitney U per lipid on 2nd–98th-percentile-scaled intensities,
+  Benjamini–Hochberg q < 0.05, |log2 FC| > 0.2 — and (iii) both children are continuous: present
+  (≥ 10 pixels) in more than 2 sections with a consecutive pair, and either fewer than 3 peaks or
+  a top-two peak ratio above 1.4 in their Gaussian-smoothed (σ = 1.8) per-section share.
+* **Transfer check.** Sections are split into train / validation / test as EUCLID does (≥ 5
+  sections: every fifth + 2 validates, every fifth + 1 tests; 3–4: first validates, second
+  tests; fewer: a random 60/20/20 pixel split). A gradient-boosted classifier on the embedding —
+  XGBoost with EUCLID's settings when installed, else scikit-learn's
+  `HistGradientBoostingClassifier` (1000 rounds, depth 8, learning rate 0.02, early stopping
+  after 7 rounds) — is trained on the balanced (under-sampled) training pixels and must reach 60 %
+  accuracy on the test pixels. Its predictions over the node become the children, and the local
+  factors pass down as the children's parent embedding. The stored per-node models let a learned
+  tree label new pixels (`EuclidTree.apply`), which `lipizones_joint(learn_on=…)` uses.
+* **Colours.** Leaves are grouped by their level-3 ancestor (EUCLID's *class*), one colormap per
+  class (RdYlBu, terrain, PiYG, cividis, plasma, PuRd, inferno, PuOr); within a class a
+  nearest-neighbour chain over mean profiles (pixels standardized across lipids) orders the
+  leaves, the normalized cumulative chain distance picks the colour, and every other leaf gets
+  70 % more saturation.
+* **Deviations from EUCLID's code.** (1) On data with no more sections than the continuity rule
+  needs (a single slide), the continuity test cannot pass and is replaced by a spatial-coherence
+  test: the cut's chance-corrected 4-neighbour agreement (Cohen's kappa, below) must reach 0.2.
+  Without a spatial test the random-pixel hold-out passes any k-means cut and noise is split (on a
+  homogeneous synthetic section: 8 lipizones without it, 1 with it, `tests/test_euclid.py`).
+  (2) Differential lipids are tested between the two children; EUCLID's code passes the 60-cluster
+  k-means labels at that point. (3) A backSPIN refusal moves on to the next combination (EUCLID
+  raises) and a classifier predicting one class for every pixel counts as a failed transfer.
+  (4) Without `xgboost`, `leidenalg` or `openTSNE` the scikit-learn / built-in equivalents above
+  are used. (5) Feature selection (optional) uses relative dropout (a section mean below 1 % of
+  the feature's overall mean) instead of EUCLID's absolute uMAIA-scale threshold. (6) A class
+  holding one lipizone gets its colormap's midpoint instead of black.
+* **Benchmarks** (`tests/test_euclid.py`, synthetic sections with territories marked by modules
+  of six co-varying lipids): on one section the level-2 cut reaches ARI > 0.55 against the five
+  planted territories with white matter on one side of the first cut; homogeneous tissue stays one
+  lipizone; across four sections with a ×3 batch offset in one, every lipizone draws on all four
+  (no section above 45 %), which fails without Harmony; a tree learned on two animals transfers
+  to a third.
+
+### Bisect method
+
+**Input.** The feature matrix on the chosen m/z set, per-pixel normalized (TIC by default), then
+`log(1 + x/τ)` with τ the 5th percentile of the nonzero intensities (the fold pseudocount of
+§6). Dividing by τ first makes the transform logarithmic at any normalization scale, so
+multiplicative noise has about the same spread in every territory. Pixels without lipid signal
+are dropped: the detected tissue is restricted to pixels whose raw summed feature intensity is at
+least 10 % of the tissue median (`tissue_scope`), and a caller's mask is intersected with it.
+
+**Recursive bipartition.** Level by level, every node's pixels are standardized *within the
+node*, reduced by PCA (10 components by default) and split in two by 2-means (bisecting k-means,
+Steinbach et al. 2000; §5), fitted on at most 15 000 pixels and applied to all. Before PCA, each
+standardized lipid is weighted by its spatial autocorrelation inside the node: Moran's I over the
+4-neighbour pairs with both pixels in the node (Moran 1950, *Biometrika* 37:17,
+doi:10.2307/2332142), negative values set to 0. Per-pixel normalization spreads correlated noise
+over every feature, so without this weight a territory marked by a single lipid is outvoted
+(on the synthetic benchmark in `tests/test_lipizones.py`, a single-lipid tract split failed
+without it and succeeds with it). The larger child is always listed first.
+
+**Two gates per split.**
+
+* *Spatial coherence.* Cohen's kappa of the split over the node's 4-neighbour pairs (Cohen 1960,
+  *Educ. Psychol. Meas.* 20:37, doi:10.1177/001316446002000104). The statistic is observed
+  neighbour agreement against the agreement a random labelling of the same sizes would give. A
+  split below `min_coherence` (default 0.2) is salt-and-pepper, not territories, and is refused.
+  On the benchmark, real splits score 0.5 to 0.95 and noise splits score below 0.15.
+* *Held-out transfer.* The node's pixels are divided into two halves. On a slide with two or
+  more tissue sections (`spatial.sample_labels`), whole sections alternate between the halves.
+  On a single section, a checkerboard of square blocks is used, about a tenth of the tissue's
+  linear extent each. A model trained on one half reproduces the split there, and it then labels
+  the other half. By default the model is the half's own standardization, spatial weights and
+  PCA with a nearest-centroid rule. With `validator="boosted"` it is a gradient-boosted
+  classifier on the lipids, scikit-learn's `HistGradientBoostingClassifier` in place of the
+  atlas' XGBoost. The model's labels are compared with the split by the adjusted Rand index
+  (Hubert & Arabie 1985, *J. Classif.* 2:193, doi:10.1007/BF01908075), both directions are
+  averaged, and a split below `min_reproducibility` (default 0.5) is refused. A split that
+  separates sections (a batch effect) or holds in one place only fails. This is a *transfer*
+  test, not a uniqueness test. A node holding several equally distinct territories can be
+  grouped in two in many consistent ways, and any consistent grouping passes. An earlier design
+  compared independently derived splits of the two halves; it refused exactly those nodes and
+  was dropped.
+
+A node also stops at `max_depth` (default 6, so at most 64 lipizones), below `min_size` (default
+0.4 % of the tissue, at least 20 pixels) or when a validation half is too small to test. Every
+node records why it stopped.
+
+**Readouts.** Per split: the held-out ARI, the kappa, the silhouette in the split's own
+embedding (Rousseeuw 1987; §5) and the *driver* ions, the standardized mean difference between
+the two children. Per node: the mean profile in tissue-wide standard-deviation units, whose
+extremes are the lipizone's marker and depleted lipids. The per-region composition table is the
+share of each region's tissue in every lipizone; it reads out a lipizone-specific remodelling
+between conditions. The embedding inset is a t-SNE (default; van der Maaten & Hinton 2008) or UMAP
+(McInnes et al. 2018) of 3 000 pixels, drawn so every leaf is represented, after per-feature
+standardization and PCA to 30 components.
+
+**Colours.** *Tree*: each split halves its parent's hue interval, so siblings share a colour
+family and the first split sets the two big families; the last two path bits alternate value and
+saturation. *Similarity*: the leaves' mean profiles are reduced to three principal axes mapped to
+CIELAB lightness (58 to 90) and the two opponent axes. *Distinct*: golden-ratio hue steps with
+cycling saturation and value. The dot map draws each pixel as an antialiased disc (82 % of the
+pitch by default) on a dark ground; highlighting keeps 22 % brightness on the other lipizones.
+
+**Joint runs.** `lipizones_joint` stacks several datasets, z-scores each lipid per sample first
+(a light batch alignment, as in the joint segmentation of §5), and uses the samples as the
+held-out sections. The tree, and so every lipizone id, is shared across samples.
+`sample_composition` gives each sample's share per lipizone, the group means and, for two groups,
+their difference. With a handful of animals per group this is descriptive (effect sizes, no test).
+
+**Not implemented.** The atlas' normalization and cross-animal harmonization, and naming lipizones
+by registered anatomy (Allen CCF).

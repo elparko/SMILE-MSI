@@ -1430,7 +1430,8 @@ class CohortMixin:
                 res = cohort_engine.group_comparison(tbl, ga, gb, method=method,
                                                      paired=paired, pair_by=pair_by)
                 attrs = dict(res.attrs)
-                res = pipeline.annotate_df(res, "mz", mode=mode, ppm=id_ppm)
+                res = pipeline.annotate_df(res, "mz", mode=mode, ppm=id_ppm,
+                                          db=getattr(self, "_lipid_db", None))
                 res.attrs.update(attrs)         # annotate_df may drop attrs (labels/test/warning)
             return {"tbl": tbl, "res": res, "targets": list(targets), "ga": ga, "gb": gb,
                     "method": method, "paired": paired, "pair_by": pair_by,
@@ -2659,7 +2660,8 @@ class CohortMixin:
                 tbl, ga, gb, subject_by=subject_by, model=model, compartments=comps,
                 method=method, transform=transform, compartment_from=comp_from)
             attrs = dict(res.attrs)
-            res = pipeline.annotate_df(res, "mz", mode=mode, ppm=id_ppm)
+            res = pipeline.annotate_df(res, "mz", mode=mode, ppm=id_ppm,
+                                          db=getattr(self, "_lipid_db", None))
             res.attrs.update(attrs)          # annotate_df drops attrs (labels/test/warning)
             return {"tbl": tbl, "res": res, "targets": list(targets), "ga": ga, "gb": gb,
                     "model": model, "method": method, "summary": summary, "norm": norm,

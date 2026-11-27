@@ -185,6 +185,36 @@ def test_open_slide_refuses_a_slide_that_moved(home, saved):
         headless.open_slide(saved)                   # synthetic source has no file on disk
 
 
+@pytest.fixture
+def bare_imzml(tmp_path):
+    path = tmp_path / "data" / "bare.imzML"
+    path.parent.mkdir()
+    return demo.write_synthetic_imzml(str(path), width=6, height=5, seed=2)
+
+
+def test_open_slide_opens_a_bare_imzml_with_defaults(home, bare_imzml):
+    slide = headless.open_slide(bare_imzml)
+    assert slide.session_path in (None, "")
+    assert slide.ds.n_pixels == 30
+    assert slide.data["source"] == bare_imzml
+    assert not slide.api.masks
+
+
+def test_resolve_session_ref_does_not_treat_an_imzml_as_a_session(home, bare_imzml):
+    with pytest.raises(FileNotFoundError, match="no session matches"):
+        headless.resolve_session_ref(bare_imzml)
+
+
+def test_open_slide_names_a_missing_imzml(home, tmp_path):
+    with pytest.raises(FileNotFoundError, match="imzML file not found"):
+        headless.open_slide(str(tmp_path / "gone.imzML"))
+
+
+def test_open_slide_still_loads_a_session_json(home, saved):
+    with pytest.raises(FileNotFoundError, match="not where it was left"):
+        headless.open_slide(saved)
+
+
 def test_open_dataset_names_the_missing_ibd(tmp_path):
     imzml = tmp_path / "slide.imzML"
     imzml.write_text("<mzML/>")
@@ -207,3 +237,46 @@ def test_run_result_reads_back_a_stored_table(home, saved):
 
     got = headless.run_result(saved, run.run_id)
     assert list(got.columns) == ["mz", "AUC"] and float(got["AUC"][0]) == 0.9
+
+
+def _save_session_for(ds, source, regions):
+    data = session.build_session(
+        source=source, settings={"ppm": 20.0, "norm": "tic", "reduce": "sum"},
+        peaks=[], named_regions=regions, n_pixels=ds.n_pixels,
+        dataset_fingerprint=library.dataset_fingerprint(ds))
+    path = session.managed_path(source, library.dataset_fingerprint(ds))
+    session.save_session(path, data)
+    return path
+
+
+def test_open_slide_finds_a_session_saved_under_another_path(home, bare_imzml):
+    probe = headless.open_dataset(bare_imzml)
+    old = "/old/drive/data/bare.imzML"
+    mask = np.arange(probe.n_pixels) < 10
+    _save_session_for(probe, old, [
+        {"name": "top", "color": "#e6194b", "mask": mask, "group": "Group A", "sample": old}])
+    slide = headless.open_slide(bare_imzml)
+    assert slide.source == bare_imzml
+    assert slide.data["source"] == bare_imzml
+    assert int(slide.api.masks["top"].sum()) == 10
+    assert slide.note == ""
+
+
+def test_open_slide_relative_name_does_not_open_another_slides_file(
+        home, bare_imzml, tmp_path, monkeypatch):
+    (tmp_path / "other").mkdir()
+    other = demo.write_synthetic_imzml(str(tmp_path / "other" / "bare.imzML"), width=4, height=4,
+                                       seed=3)
+    probe = headless.open_dataset(other)
+    _save_session_for(probe, other, [])
+    monkeypatch.chdir(os.path.dirname(bare_imzml))
+    slide = headless.open_slide("bare.imzML")
+    assert slide.source == "bare.imzML"
+    assert slide.ds.n_pixels == 30
+    assert not slide.api.masks
+
+
+def test_open_slide_without_a_session_says_so(home, bare_imzml):
+    slide = headless.open_slide(bare_imzml)
+    assert slide.note == "no saved session found for bare.imzML; opened with defaults"
+    assert slide.summary()["note"] == slide.note

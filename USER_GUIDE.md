@@ -315,3 +315,309 @@ run it on the loaded slide, then save it as a reusable workflow preset.
   [`SCRIPTING.md`](SCRIPTING.md).
 - **Save as workflow** — store a script under `~/.smile-msi/workflows/` (*Workflows → Save as…*) and
   reload it on any slide. **Examples ▾** drops in starter scripts.
+
+## 12. N-glycan imaging (compositions, pathway, enzyme flux)
+
+For sections imaged after on-tissue PNGase F release, switch the annotation database with
+**Data ▸ N-glycan database…**: pick the species (mouse/rat add NeuGc and α-Gal compositions), the
+sialic-acid stabilisation chemistry used on the tissue (none / ethyl ester / amide / dimethylamide)
+and the reducing end, and whether to keep the lipid classes alongside. The choice is remembered.
+Set the mode to **positive** for native glycans ([M+Na]⁺ / [M+K]⁺) or **negative** for
+sialylated / sulfated ones ([M−H]⁻ / [M−2H]²⁻), then rebuild the feature list: peaks now read
+`Man5 (Hex5HexNAc2)`, `FA2G2S2 (Hex5HexNAc4dHex1NeuAc2)` … with the class
+*Oligomannose / Paucimannose / Hybrid / Complex*.
+
+Two things to keep in mind, because the module is built around them:
+
+* **A match is a monosaccharide count, never a structure.** Hex₅HexNAc₄NeuAc₂ is a dozen
+  molecules (branch positions, α2,3 vs α2,6, bisected or not). Structure needs MS/MS, exoglycosidase
+  arrays or CCS. The class label is the most likely one and its *alternatives* are listed; antennae
+  and galactoses are reported as bounds; the HNK-1 epitope is a *candidate* (HexA + sulfate on a
+  LacNAc arm), not an identification.
+* **Compositions sit on one ordered pathway.** Man₉ → … → Man₅ (mannosidase I), MGAT1, MAN2,
+  MGAT2, galactosylation, sialylation / fucosylation, terminal epitopes. A ratio *along* an edge is
+  the throughput of that enzyme (Man₅/Man₉ = mannosidase-I flux, FA2G2/A2G2 = FUT8) — a flux, not
+  a pool — and is more informative than either species' level.
+
+In the Analyze gallery, category **Glycans**:
+
+* **Glycan profile (traits & enzyme flux per group)** — one column per labelled group, one row
+  per readout: class fractions, `processing_index`, `mean_mannose`, fucosylation / sialylation /
+  HNK-1 indices, antennarity, then the per-enzyme flux log-ratios. Hover the *what* column for
+  the definition.
+* **Glycan readouts (A vs B)** — the same readouts tested between two groups (exact AUC, chosen
+  test, BH q across readouts; across ROI replicates when the groups are replicated ROIs).
+
+Reading the result: a rise in the oligomannose rows with a fall in `processing_index` /
+MGAT1 flux is **incomplete Golgi processing**; a change in the sialylation / HNK-1 / FUT8 rows
+with the processing rows unchanged is **altered terminal decoration**. Different enzymes,
+different mechanisms.
+
+Script: `glycan_profile(groups=…)`, `glycan_comparison(a, b)`, `annotate(database="N-glycans",
+species="mouse")`. Cohort tables: `smile_msi.glycan.cohort_readouts(table)`. Try it on
+`demo.make_synthetic(kind="glycan")`, whose core has the first story and whose lesion has the
+second. Details and references: `plans/26-glycan-analysis.md`, `METHODS.md`.
+
+
+## 13. Lipizones (hierarchical lipid territories)
+
+*Lipizones* are territories of pixels that share a membrane-lipid composition, as defined by the
+spatial lipid atlas of the mouse brain. The tissue is split in two, then each half in two again,
+and so on. The result is a tree: coarse levels separate grey from white matter, deeper levels
+resolve layers, nuclei and tracts. The view draws every MALDI-MSI pixel as a dot coloured by its
+lipizone, next to a t-SNE of the pixels in the same colours, like the atlas figures.
+
+**Run it.** Build a feature list of lipids first. Annotated lipids or *Coherent feature
+extraction* work best, because noisy or off-sample peaks only add noise. Then open **Analyze ▸
+Segmentation ▸ Lipizones (hierarchical lipid territories)** and press **Run**.
+
+**Method.** *euclid* (the default) is the atlas authors' own pipeline, EUCLID, ported from their
+code: the lipids are embedded by seeded NMF (one factor per group of co-varying lipids), Harmony
+removes differences between tissue sections, and each territory is cut in two by k-means (60
+clusters) plus a backSPIN cut of the cluster profiles. A cut is kept when more than two lipids
+differ between its halves, when the halves hold across sections (on a single section: when they
+form territories, neighbouring pixels agreeing) and when a boosted classifier reproduces it on
+held-out tissue at least 60 % accurately. Its settings are marked *(EUCLID)*: *k-means clusters
+per cut*, *Differential lipids per cut*, *Min |log2 FC|*, *Min held-out accuracy*, *Factor
+combinations tried*, *Harmony across sections* and *EUCLID feature selection*. EUCLID works best
+with many lipids (it finds a factor per lipid module; with a dozen lipids it has little to work
+with) and, like the atlas, with several sections: it keeps cutting until territories get small,
+so its finest level is fine-grained and the upper levels carry the big structure. *bisect* is a
+lighter method (PCA + 2-means per split); its settings are marked *(bisect)*.
+
+Shared settings:
+
+* **Levels** caps the depth, so at most 2^levels lipizones (6 → 64; EUCLID's ids have six levels).
+* **Min lipizone size** (0 = EUCLID's 150 pixels; bisect: 0.4 % of the tissue) stops tiny splits.
+  Lower it on a large section for finer lipizones.
+* **Min spatial coherence** rejects salt-and-pepper cuts. EUCLID uses it only on a single section,
+  where its test across sections cannot apply.
+* **Min held-out transfer** (bisect) and **Min spatial coherence** are the two gates every bisect split must pass.
+  A model trained on half the tissue must reproduce the split on the other half. Neighbouring
+  pixels must also fall on the same side more often than chance. Raise them for a stricter tree,
+  lower them to explore.
+* **Held-out tissue**: *auto* uses whole sections when the slide carries two or more, else a
+  checkerboard of blocks. With replicate sections on one slide, a split must hold in both, so a
+  batch effect in one section never becomes a lipizone.
+
+**Read it.** The settings fold away when the result appears; click *Settings* to reopen them.
+
+* **Level** walks the tree from the whole tissue (0) to the finest lipizones.
+* **Colours**: *Atlas* is EUCLID's colouring (the default for EUCLID results): one colormap per
+  class of the first three levels, similar lipizones in close colours.
+  *Tree* gives siblings the same colour family, so the hierarchy reads at a glance.
+  *Lipid similarity* gives lipizones with similar lipids similar colours. *Distinct* maximizes
+  contrast.
+* **Pixels**: dots (the atlas look) or squares, and the dot size. Scroll to zoom into single
+  pixels, drag to pan, and press *Fit* to frame the section again.
+* Click a dot, a point in the t-SNE or a row of the tree to **highlight** a lipizone. The rest
+  dims, and the panel lists its marker lipids (enriched and depleted, in tissue-wide standard
+  deviations) and the ions that drive its split. Click an ion there to make it the active ion
+  (the Ion image tab follows).
+* The **Tree** tab shows every lipizone with its size, how well the split below it transferred
+  (EUCLID: classifier accuracy; bisect: adjusted Rand index) and how coherent it was, and why each
+  leaf stopped. Hover the last column for the reason. EUCLID results also give each lipizone's
+  six-digit EUCLID id (in the side panel and the level table) and each split's number of
+  differential lipids.
+
+**Use it.**
+
+* **Apply ▸ Create regions for this level** makes one named region per lipizone, coloured as on
+  screen. **Create a region from the highlighted lipizone** makes just one. **Split the
+  highlighted lipizone by region** makes one region per overlap with your existing regions (for
+  example *LZ 1.2 ∩ control* and *LZ 1.2 ∩ treated*). **Use this level as the segmentation** hands
+  the cut to the Segmentation tab.
+* The **Composition** tab gives the share of each region's tissue in every lipizone at the current
+  level. To compare conditions, put a control and a treated section on one slide, draw a region
+  around each, run lipizones with held-out sections and read which lipizones grow or shrink. The
+  atlas used this to show layer-4-specific remodelling of the cortex in pregnancy. To see which
+  lipids change inside one lipizone, highlight it, choose *Split the highlighted lipizone by
+  region*, and run *Region comparison (A vs B)* on the two pieces.
+* **Export ▸ Atlas figure** saves the dot map with the t-SNE inset as a PNG. The other entries save
+  the per-pixel lipizone at every level, the level table and the full tree as CSV.
+
+The run is kept in **Analyses ▸ History** and re-opens with the full interactive view.
+
+**Across animals.** To compare lipizones between animals (control and pregnant brains on separate
+slides, say), add the slides to the cohort and label their groups in the Samples panel. Then open
+**Cohort segmentation**, tick the samples and press **Joint lipizones**. One tree is built over
+all of them, with the slides as the held-out sections, so a lipizone name means the same
+territory in every animal and is drawn in the same colour. The *Joint lipizones* tab shows one
+full lipizone view per sample; the level and colours follow when you switch samples. Beside it,
+**Composition by sample** gives each sample's share per lipizone, the mean per group and the
+difference between two groups, in percentage points. With the EUCLID method, **Learn on** can
+restrict learning to one group (the controls, say): the tree is built on those slides and
+transferred to every slide with the learned classifiers, as the atlas does for pregnancy. With few animals per group, read those as
+effect sizes. From a script, `smile_msi.lipizones.lipizones_joint([ds1, ds2], mzs)` does the
+same. Method details: `METHODS.md` (Lipizones) and `plans/27-lipizones.md`.
+
+## 14. Analysis chat (`smile-msi chat`)
+
+The chat is a page in your browser. You describe an analysis in plain language. A model runs it
+with the same tools as the MCP server (section 16). Each tool call shows as it runs. Figures
+appear in the page. The whole session goes to a log.
+
+**Install.**
+
+* A local model needs only the base install: `uv pip install -e .`.
+* Claude needs the `anthropic` package: `uv pip install -e '.[agent]'`.
+* The chat does not need the `[gui]` extra. It runs in its own process, separate from the app.
+* The `[mcp]` extra is for external MCP clients. The chat does not use it.
+
+**Start it.**
+
+```bash
+smile-msi chat                                     # Claude
+smile-msi chat --provider local --model qwen3:14b  # local server
+```
+
+The page opens in your browser. Use `--no-browser` to print the URL only.
+
+| Option | Meaning |
+|---|---|
+| `--provider claude\|local` | Model source. Default `claude`. |
+| `--model NAME` | Model name. The Claude default is `claude-opus-5-5`. |
+| `--base-url URL` | URL of the local server. Default `http://localhost:11434/v1` (Ollama). |
+| `--effort low\|medium\|high\|xhigh\|max` | Claude reasoning effort. Default `high`. |
+| `--vision` | Tell the chat that the local model can read images. |
+| `--approve-scripts` | Ask before every script the model runs. |
+| `--port N` | Port of the page. Default `8765`. |
+| `--no-browser` | Do not open the browser. |
+
+**Providers.**
+
+* **Claude.** The chat finds credentials in this order: the API key you paste in **Settings**,
+  the `ANTHROPIC_API_KEY` variable, or an `ant auth login` profile.
+* **Local.** Any server with an OpenAI-style `/chat/completions` endpoint works: Ollama,
+  LM Studio, llama.cpp `server`, vLLM. Set the URL in **Settings** or with `--base-url`. Turn on
+  *Model can read images* for a vision model. Tool use is only as good as the model's function
+  calling. A local setup sends no data off the machine.
+
+**Settings.** The **Settings** button changes provider, model, key, effort, server URL and the
+script-approval checkbox. *Save & start new conversation* applies them and starts a new log.
+The API key stays in the memory of the chat process. The chat does not write it to the log or
+to disk.
+
+**Setup.** Before the first message the chat asks for the analysis setup: the question, the unit
+of replication, the FDR and effect-size limits, and the method settings. The values come from an
+Analysis Profile that the desktop app shares (section 6). The chat applies the setup to the slide
+and fills it into tool calls. A call that uses another value is flagged in the chat and logged as
+a deviation. The **Setup** button changes the setup during the analysis. The change is recorded.
+
+**Approval.**
+
+* Creating, editing or deleting a user tool always asks you first, and shows the code.
+* Running an approved tool does not ask.
+* `run_script` runs ordinary Python with your permissions. By default it does not ask.
+* To review every script, tick *Ask before every script the model runs* in **Settings**, or
+  start with `--approve-scripts`.
+* Approval is a review step. It is not a sandbox.
+
+**Library.** The **Library** button lists your tools and flows. A tool is a short script with
+declared parameters. Each version is kept in `~/.smile-msi/agent/tools/<name>/`, and each run
+is logged with the version and a hash of the code. A flow is an ordered list of tool calls with
+`{{placeholders}}`. Replay a flow on another slide.
+
+**Log.** The chat writes an append-only log to `~/.smile-msi/agent/logs/`. The **Log** button
+downloads it as Markdown, with a replayable list of the tool calls. If you set
+`$SMILE_MSI_HOME`, the folder moves with it.
+
+**Stop and New.** *Stop* ends the turn. A tool that still runs after a short grace period is
+interrupted. A runaway script stops at its next Python instruction. A long numerical call stops
+when it returns. *New* does the same and starts a new conversation at once.
+
+**Network.** The server binds to `127.0.0.1` only. It checks the `Host` and `Origin` headers. Every
+request needs a token that the server creates at launch and puts in the URL it opens. See
+`SECURITY.md`.
+
+## 15. Reviewer
+
+The **Review** button in the chat checks the analysis so far. It runs two passes.
+
+1. **Rule checks.** No model is used. The checks read the session log and flag these problems:
+   * p-values computed over pixels when the unit of replication is not the pixel
+   * tool failures that the reply did not mention
+   * lipid IDs stated as fact, without a hedge
+   * a p-value or q-value without an effect size
+   * values that differ from the locked setup
+   * a setup that was accepted without review
+   * no recorded question
+2. **Referee report.** A separate model call reads the Markdown log, with no tools, and writes a
+   short report. It lists major issues, minor issues, and what is well supported.
+
+Each finding has a severity (major, minor or note) and cites log entries, so you can check the
+claim. The findings go into the log and into the Markdown download.
+
+The rule checks use text patterns. They accept some false alarms to avoid silence. Treat a
+finding as a prompt to look, not as a verdict. Review cannot start while a turn runs. Press
+*Stop* first.
+
+## 16. MCP bridge (external assistants)
+
+`python -m smile_msi.mcpserver` starts a Model Context Protocol server on standard input and
+output. An MCP client, such as a desktop assistant or a coding assistant, can then use the engine.
+
+```bash
+uv pip install -e '.[mcp]'
+<path-to>/python -u -m smile_msi.mcpserver
+```
+
+* The server reads the sessions that the app saves. It never writes to them.
+* Result tables and figures go to `~/.smile-msi/mcp-results`. Set `$SMILE_MSI_MCP_OUT` to move
+  the folder. The tool returns the path.
+* A table comes back as a short preview plus the path of the full CSV.
+* Start with `list_slides` and `slide_state`. Both answer from disk without loading a dataset.
+  `open_slide('demo')` opens the synthetic slide.
+
+**Built-in tools.** `list_slides`, `slide_state`, `analysis_catalog`, `scripting_guide`,
+`run_result`, `open_slide`, `state`, `find_peaks`, `run_analysis`, `run_script`, `send_regions`,
+`ion_image`, `mean_spectrum`, `annotate`, `export_feature_table`, `close_slide`.
+
+**Your chat tools and flows.** The bridge adds a fixed set of nine tools, so the tool list of the
+client never changes when you make a new tool: `list_user_tools`, `run_user_tool`,
+`get_tool_code`, `save_flow`, `list_flows`, `run_flow`, `create_tool`, `edit_tool`,
+`delete_tool`. The tools and flows are the ones in `~/.smile-msi/agent/`, so a tool made in the
+chat is available to the client at once. `create_tool`, `edit_tool` and `delete_tool` are marked
+destructive, so the client asks you before it runs them.
+
+`run_script` runs Python with your permissions. Read `SECURITY.md` before you connect a client you
+do not control.
+
+## 17. Atlas figures (`smile_msi.atlasviz`)
+
+Two functions draw figures in the style of the lipizone atlas. They need only NumPy, SciPy and
+Matplotlib. Use them from a script or a Python session.
+
+**`dot_mosaic(image, path=None, *, ...)`** draws a 2-D array as round dots on a black background.
+
+* A float image is an ion image. It is coloured with `cmap` between `vmin` and `vmax`.
+* An integer label image, or any image with `colors=`, is painted with `colors[label]`. Use a
+  list of hex colours, for example from `spatial.segment_colors`.
+* NaN pixels and negative labels get no dot.
+* `dot` sets the dot diameter as a fraction of the pixel pitch. Default `0.85`.
+* `pixel_size_um` adds a scale bar. `scale_bar_um` sets its length.
+* `inset_outline=True` adds a small outline of the tissue in the top-right corner.
+* Other options: `background`, `title`, `dpi` (default 300).
+* `path` can end in `.png`, `.pdf` or `.svg`. The function returns the Matplotlib figure.
+
+**`splitter_movie(hier, ds, path, k_levels=None, *, fps=12, steps_per_level=8, dot=None)`**
+writes an animation in which segments split into their children, level by level.
+
+* `hier` comes from `spatial.hierarchy(ds, peaks)`.
+* `k_levels` is a list of segment counts, for example `[2, 3, 4, 6, 8, 12]`. The default runs from
+  2 to the smaller of the tree size and 24.
+* The colours fade in OKLab, so the middle frames keep sensible colours.
+* `dot` draws every frame as a dot mosaic. Without it, frames are plain pixels.
+* `.gif` output uses Pillow. `.mp4` output needs the optional `imageio-ffmpeg` package.
+* `splitter_frames(hier, ds, k_levels, ...)` returns the frames as arrays.
+
+```python
+from smile_msi import atlasviz, spatial
+
+hier = spatial.hierarchy(ds, peaks)
+k = 8
+labels = ds.to_image(spatial.cut(hier, k).astype(float))
+atlasviz.dot_mosaic(labels, "segments.png", colors=spatial.segment_colors(hier, k),
+                    pixel_size_um=50, inset_outline=True)
+atlasviz.splitter_movie(hier, ds, "splitting.gif", dot=0.85)
+```

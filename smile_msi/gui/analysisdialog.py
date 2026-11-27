@@ -27,6 +27,11 @@ from .scope import ScopeBar
 from .. import registry
 
 
+# Result kinds whose view is a full canvas (a dot map + side panels): the settings fold closes
+# when a result is shown, so the canvas gets the dialog's height. The fold reopens on a click.
+_ROOMY_KINDS = {"lipizones"}
+
+
 def _safe_call(fn, *a, default=None):
     try:
         return fn(*a)
@@ -111,6 +116,20 @@ class AnalysisDialog(QtWidgets.QWidget):
         seed = dict(run.params) if run is not None else registry.default_params(sd.id)
         self.form = common.ParamForm(sd.params, seed,
                                      active_mz=lambda: getattr(win, "active_mz", None))
+        # A fold for the settings: a long form (a dozen fields) otherwise eats the height a
+        # canvas-sized result needs. Open by default; see _ROOMY_KINDS for the auto-fold.
+        self.b_settings = QtWidgets.QToolButton()
+        self.b_settings.setObjectName("settingsFold")
+        self.b_settings.setText(f"Settings ({len(sd.params)})")
+        self.b_settings.setCheckable(True)
+        self.b_settings.setChecked(True)
+        self.b_settings.setAutoRaise(True)
+        self.b_settings.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.b_settings.setArrowType(QtCore.Qt.DownArrow)
+        self.b_settings.setToolTip("Show or hide this analysis's settings")
+        self.b_settings.toggled.connect(self._fold_settings)
+        self.b_settings.setVisible(bool(sd.params))
+        v.addWidget(self.b_settings)
         v.addWidget(self.form)
 
         # run row ---------------------------------------------------------- #
@@ -355,7 +374,13 @@ class AnalysisDialog(QtWidgets.QWidget):
         self._render(result)
         self._build_actions(result, hydrated=hydrated)
 
+    def _fold_settings(self, show):
+        self.form.setVisible(bool(show))
+        self.b_settings.setArrowType(QtCore.Qt.DownArrow if show else QtCore.Qt.RightArrow)
+
     def _render(self, result):
+        if self.sd is not None and self.sd.result_kind in _ROOMY_KINDS:
+            self.b_settings.setChecked(False)               # give the canvas the height
         lay = self._holder.layout()
         if self._result_widget is not None:
             self._result_widget.setParent(None)
@@ -513,6 +538,13 @@ class AnalysisDialog(QtWidgets.QWidget):
         from .. import runs
         if isinstance(result, dict) and runs.json_safe(result):
             return result
+        # a typed result that knows its own JSON form (a lipizone tree) persists that, so a
+        # re-opened run rebuilds the full interactive view instead of a flat table.
+        to_payload = getattr(result, "to_payload", None)
+        if callable(to_payload):
+            payload = _safe_call(to_payload, default=None)
+            if isinstance(payload, dict) and runs.json_safe(payload):
+                return payload
         return _result_table(sd, result)
 
     def _save_thumb(self, run, store):

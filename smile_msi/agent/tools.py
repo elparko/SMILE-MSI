@@ -160,7 +160,13 @@ def shareable(path: str) -> bool:
     real = os.path.realpath(path)
     if os.path.splitext(real)[1].lower() not in SHAREABLE_EXT or not os.path.isfile(real):
         return False
-    return any(os.path.commonpath([real, root]) == root for root in share_roots())
+    for root in share_roots():
+        try:
+            if os.path.commonpath([real, root]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def image_kind(path: str) -> str:

@@ -289,6 +289,10 @@ class FeaturesTabMixin:
             at = cols.index("confidence_score") + 1
             cols.insert(at, "fdr_q")
             heads.insert(at, "FDR q")
+        if "companion_r" in df.columns:                   # co-localized sibling adducts / fragments
+            at = cols.index("n_adducts") + 1
+            cols[at:at] = ["n_companions", "companion_r", "in_source_fragment_of"]
+            heads[at:at] = ["#co-loc", "companion r", "fragment of"]
         # MS/MS is identification evidence, so it sits just before the confidence it feeds.
         # Anchored by name: a fixed index moved whenever an optional column above it appeared.
         if "msms" in df.columns:

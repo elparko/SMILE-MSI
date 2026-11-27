@@ -182,6 +182,15 @@ def test_slide_state_explains_the_demo_has_no_session():
         mcpserver.slide_state("demo")
 
 
+def test_open_slide_opens_a_bare_imzml(tmp_path):
+    from smile_msi import demo
+
+    path = demo.write_synthetic_imzml(str(tmp_path / "bare.imzML"), width=6, height=5, seed=2)
+    out = mcpserver.open_slide(path)
+    assert mcpserver._open["slide"].ds.n_pixels == 30
+    assert out["regions"] == [] or not out.get("regions")
+
+
 def test_state_requires_an_open_slide():
     mcpserver.close_slide()
     with pytest.raises(RuntimeError, match="no slide open"):

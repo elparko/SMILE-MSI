@@ -37,6 +37,25 @@ It's a **desktop app** for interactive work, backed by a **Python library** you 
 - **Component analysis** — PCA & NMF component images, t-SNE / UMAP pixel embedding.
 - **Co-localization** — rank ions by spatial similarity to a target; full co-localization matrix.
 
+**Lipizones**
+- **Hierarchical lipid territories.** The tissue is split in two, then each half again, into a
+  tree of regions defined by lipid content. A split stays only if neighbouring pixels agree and a
+  model trained on one part of the tissue reproduces it on another part.
+- Default method **EUCLID** (a port of the atlas authors' pipeline), with a lighter *bisect*
+  method. Open it under **Analyze ▸ Segmentation ▸ Lipizones**, or call `lipizones(...)` in a script.
+- Dot maps with a level slider, a t-SNE of the pixels in the same colours, marker lipids per
+  lipizone, and region composition for comparing conditions. **Joint lipizones** builds one
+  tree over several slides. See [User Guide §13](USER_GUIDE.md).
+
+**N-glycans**
+- Released N-glycans are annotated as **monosaccharide compositions** (for example
+  Hex₅HexNAc₄dHex₁NeuAc₂), not structures. The annotator, isotope scoring and FDR are the same as
+  for lipids.
+- Glycan classes (oligomannose, paucimannose, hybrid, complex), trait indices (fucosylation,
+  sialylation) and enzyme-flux ratios along the processing pathway, with an exact A-vs-B test
+  per readout. Open it under **Analyze ▸ Glycans**, or call `glycan_profile` / `glycan_comparison`
+  in a script. See [User Guide §12](USER_GUIDE.md).
+
 **Statistics**
 - **Exact** rank-based ROC **AUC** + Mann–Whitney *p* + Benjamini-Hochberg **FDR** between two
   regions (drawn ROIs or segmentation clusters) — no Gaussian approximation; per-pixel values.
@@ -200,6 +219,11 @@ uv pip install -e '.[agent]'                       # Claude via the official SDK
 smile-msi chat                                     # API key in Settings, ANTHROPIC_API_KEY, or `ant auth login`
 smile-msi chat --provider local --model qwen3:14b  # any OpenAI-compatible server (Ollama default URL)
 ```
+
+The chat does not need the `[gui]` extra. The base install runs it with a local model. The
+`[agent]` extra adds the `anthropic` package, which only the Claude provider needs. The `[mcp]`
+extra is separate: it adds the MCP SDK for external clients such as desktop assistants
+(see above). The chat does not use it, and `[mcp]` does not install the chat's Claude support.
 
 - **Your model.** Claude (default `claude-opus-5-5`, effort selectable) or a local model behind an
   OpenAI-compatible endpoint (Ollama, LM Studio, llama.cpp, vLLM — `--base-url`). A local setup

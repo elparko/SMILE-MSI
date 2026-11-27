@@ -80,7 +80,7 @@ class ScriptAPI:
     NAMESPACE_FUNCS = (
         "mean_spectrum", "ion_image", "ion_vector", "feature_matrix",
         "find_peaks", "find_spatial_features", "set_features", "get_features",
-        "segment", "compare", "discriminating", "multigroup", "markers",
+        "segment", "lipizones", "compare", "discriminating", "multigroup", "markers",
         "roi_localization", "region_membership", "colocalize", "coloc_modules",
         "pca", "nmf", "plsda", "embedding", "annotate", "run",
         "region", "group", "region_names", "group_names",
@@ -433,6 +433,29 @@ class ScriptAPI:
                           "pass mask= to cluster tissue only")
         return res
 
+    def lipizones(self, features=None, max_depth: int = 6, min_size: int = 0,
+                  min_reproducibility: float = 0.5, min_coherence: float = 0.2,
+                  validation: str = "auto", mask=None, peak_labels=None, **params):
+        """Hierarchical lipid territories (lipizones) → a ``Lipizones`` tree. ``method="euclid"``
+        (default) runs the mouse-brain atlas' EUCLID pipeline; ``method="bisect"`` the lighter
+        PCA bisection. EUCLID settings (``K``, ``min_diff_lipids``, ``min_fc``,
+        ``min_accuracy``, ``combinations``, ``harmony``, ``feature_selection``) pass through
+        ``params``. Read it
+        per level: ``.level_nodes(k)``, ``.labels_at(k)``, ``.label_image(k)``, ``.table(k)``,
+        ``.tree_table()``; ``.to_segmentation(k)`` hands a level to the region tools.
+        ``params`` reach the ``lipizones`` step (``validator``, ``spatial_weighting``,
+        ``n_components``, ``embed``, ``embed_sample``)."""
+        inp = {"mzs": self._features(features), "mask": self._mask(mask)}
+        if peak_labels is not None:
+            inp["peak_labels"] = peak_labels
+        res = self._run_step("lipizones", inp,
+                             dict(max_depth=max_depth, min_size=min_size,
+                                  min_reproducibility=min_reproducibility,
+                                  min_coherence=min_coherence, validation=validation,
+                                  tol_ppm=self.ppm, norm=self.norm, **params))
+        self._log(f"lipizones → {res.summary()}")
+        return res
+
     # ---- statistics ----------------------------------------------------- #
     def compare(self, a, b, features=None, method: str = "mwu", samples=None):
         """Per-ion comparison of two groups A vs B (AUC + signed log2_fc + test) → DataFrame.
@@ -528,10 +551,52 @@ class ScriptAPI:
 
     # ---- annotation ----------------------------------------------------- #
     def annotate(self, features=None, mode: str = "negative", match_ppm: float = 5.0,
-                 image_ppm: float = 10.0):
-        """Match the feature set to the lipid database (isotopes + adducts + confidence) → DataFrame."""
+                 image_ppm: float = 10.0, database: str = "lipids", species: str = "human",
+                 derivatization: str = "native", reducing_end: str = "free"):
+        """Match the feature set to the database (isotopes + adducts + confidence) → DataFrame.
+        ``database`` = ``"lipids"`` (default), ``"N-glycans"`` or ``"lipids + N-glycans"``;
+        the glycan space is shaped by ``species`` / ``derivatization`` / ``reducing_end``."""
         return self._run_step("annotate", {"mzs": self._peak_records(self._features(features))},
-                              dict(mode=mode, match_ppm=match_ppm, image_ppm=image_ppm, norm=self.norm))
+                              dict(mode=mode, match_ppm=match_ppm, image_ppm=image_ppm, norm=self.norm,
+                                   database=database, species=species,
+                                   derivatization=derivatization, reducing_end=reducing_end))
+
+    # ---- N-glycans: composition readouts along the pathway (glycan.py) --- #
+    def glycan_profile(self, features=None, groups=None, mode: str = "positive",
+                       id_ppm: float = 5.0, species: str = "human", stat: str = "median",
+                       **params):
+        """Per-group glycan readouts — class fractions, trait indices (mean mannose,
+        fucosylation / sialylation / HNK-1 …) and enzyme-flux log-ratios along the
+        biosynthetic pathway — from the feature set matched to N-glycan compositions →
+        DataFrame (rows = readouts, columns = groups). ``params`` reach the ``glycan_profile``
+        step (``derivatization``, ``reducing_end``, ``pseudocount``)."""
+        labels, names = self._labels(groups)
+        if names is None:
+            names = [f"cluster {i}" for i in range(int(labels.max()) + 1)]
+        df = self._run_step("glycan_profile", {"mzs": self._features(features), "labels": labels,
+                                               "names": names},
+                            dict(mode=mode, id_ppm=id_ppm, species=species, stat=stat,
+                                 tol_ppm=self.ppm, norm=self.norm, **params))
+        self._log(f"glycan profile over {len(names)} groups → {len(df)} readouts")
+        return df
+
+    def glycan_comparison(self, a, b, features=None, mode: str = "positive", id_ppm: float = 5.0,
+                          species: str = "human", method: str = "mwu", samples=None, **params):
+        """A-vs-B test on every glycan readout (AUC + test + BH q across readouts) → DataFrame.
+        ``a`` / ``b`` are group/region names or masks; ``samples`` per-pixel replicate ids (or a
+        region name) make the test run across replicates instead of pixels."""
+        ma, mb = self._mask(a), self._mask(b)
+        if ma is None or mb is None or not ma.any() or not mb.any():
+            raise ScriptError("both groups must resolve to pixels.")
+        inp = {"mzs": self._features(features), "mask_a": ma, "mask_b": mb,
+               "a_label": a if isinstance(a, str) else "Group A",
+               "b_label": b if isinstance(b, str) else "Group B",
+               "samples": (self._mask(samples) if isinstance(samples, str) else samples)}
+        df = self._run_step("glycan_comparison", inp,
+                            dict(mode=mode, id_ppm=id_ppm, species=species, method=method,
+                                 tol_ppm=self.ppm, norm=self.norm, **params))
+        self._log(f"glycan readouts {inp['a_label']} vs {inp['b_label']} → {len(df)} readouts")
+        return df
 
     def _peak_records(self, mzs, tol_ppm: float = 2.0):
         """``mzs`` as the last find_*() peak dicts where one sits within ``tol_ppm`` (so the
@@ -1098,6 +1163,16 @@ def capabilities_doc(api: ScriptAPI | None = None) -> str:
         "`log()` a clear message if the slide isn't set up for them.",
         "5. Keep it deterministic and reasonably small; this is interactive, not a batch job.",
         "6. Errors are reported with your line numbers — read the traceback and fix in place.",
+        "",
+        "## Chat, Reviewer and MCP tools",
+        "- `smile-msi chat` opens a browser chat in which a model runs these same functions "
+        "for you. Its `run_script` tool takes a script in the format of this guide. See "
+        "USER_GUIDE.md, sections 14 and 15.",
+        "- The **Review** button in the chat checks a finished analysis for common mistakes. "
+        "See USER_GUIDE.md, section 15.",
+        "- `python -m smile_msi.mcpserver` gives external MCP clients the same engine. The "
+        "`scripting_guide` tool returns this guide, and `run_script` runs a script. See "
+        "USER_GUIDE.md, section 16.",
         "",
         "## Example",
         "```python",

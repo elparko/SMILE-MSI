@@ -34,6 +34,7 @@ _TRAIL_W = 40
 _UNDER_H = 14
 _ROW_GAP = 11
 _MARGIN = 14
+LEGEND_GAP_PX = 12
 _WHITE = QtGui.QColor("#f2f4f8")        # primary ink on a dark backing
 _DIM = QtGui.QColor("#cfd6e0")          # secondary ink (lo/hi, overflow) on a dark backing
 _INK_DARK = QtGui.QColor("#101418")     # primary ink on a light backing
@@ -100,6 +101,13 @@ class IonAnnotations(QtCore.QObject):
     def _fit(self):
         self.w.setGeometry(self.gv.viewport().geometry())
         self.w.raise_()
+
+    def legend_height(self):
+        if not self.rows or not self.w.isVisible():
+            return 0.0
+        n = min(len(self.rows), annot._MAX_ROWS)
+        extra = _UNDER_H if len(self.rows) > n else 0
+        return float(_MARGIN + (_BAR_H + _UNDER_H + _ROW_GAP) * n + extra)
 
     def _to_widget(self, vx, vy):
         sp = self.vb.mapViewToScene(QtCore.QPointF(float(vx), float(vy)))

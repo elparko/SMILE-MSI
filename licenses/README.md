@@ -10,6 +10,7 @@ These are the verbatim license texts SMILE MSI is obliged to distribute alongsid
 | `GPL-3.0.txt` | The LGPL-3.0 is written as a set of additional permissions on top of the GPL-3.0 and incorporates it by reference, so the GPL-3.0 text ships too. |
 | `CC-BY-4.0.txt` | The **Font Awesome** icon set (rendered via qtawesome) is licensed under CC BY 4.0 for the icons. |
 | `Font-Awesome-CC-BY-4.0.txt` | The required Font Awesome attribution notice. |
+| `EUCLID-BSD-3-Clause.txt` | `smile_msi/euclid.py` ports EUCLID's lipizone pipeline (La Manno lab, EPFL), BSD 3-Clause; binaries must reproduce its notice. The backSPIN notice travels in `smile_msi/backspin.py`. |
 
 `smile_msi.spec` copies this folder into the frozen bundle (`dist/SMILE MSI/licenses/`), so
 every distributed `.exe` / `.app` ships with them next to the executable.

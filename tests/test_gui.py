@@ -1519,6 +1519,28 @@ def test_gui_distinct_shared_work_on_list(win, monkeypatch, tmp_path):
         win._feature_lists = {}
 
 
+def test_gui_peak_table_small_intensity_not_rounded_to_zero(win):
+    saved_peaks = [dict(p) for p in win.peaks]
+    try:
+        win.peaks = [
+            {"mz": 700.1, "intensity": 0.123456, "snr": 190.3},
+            {"mz": 701.1, "intensity": 0.9, "snr": 184.3},
+            {"mz": 702.1, "intensity": 0.00045678, "snr": 50.0},
+            {"mz": 703.1, "intensity": 12.345, "snr": 40.0},
+            {"mz": 704.1, "intensity": 1234567.0, "snr": 30.0},
+        ]
+        win._populate_peak_table()
+        t = win.feat_table
+        col = [t.horizontalHeaderItem(c).text() for c in range(t.columnCount())].index("intensity")
+        cells = [t.item(r, col).text() for r in range(t.rowCount())]
+        assert cells == ["0.123", "0.9", "0.000457", "12.35", "1,234,567"]
+        t.sortItems(col, QtCore.Qt.AscendingOrder)
+        assert [t.item(r, col).text() for r in range(5)] == [
+            "0.000457", "0.123", "0.9", "12.35", "1,234,567"]
+    finally:
+        win._set_peaks(saved_peaks, reannotate=False)
+
+
 def test_gui_combine_feature_lists(win, monkeypatch, tmp_path):
     """The ⋯ menu's 'Combine lists…' unions two or more saved ★ lists into one new
     list, collapsing shared m/z (no duplicates) and leaving the sources intact."""
@@ -1608,7 +1630,7 @@ def test_gui_library_tab_lists_working_scopes(win):
     win._feature_scopes = {"All slide": [{"mz": 700.0}, {"mz": 701.0}],
                            "Cortex": [{"mz": 800.0}]}
     win._active_feature_scope = "All slide"
-    win.regions = [{"name": "Cortex"}]                    # so the per-region scope isn't pruned
+    win.regions = [{"name": "Cortex", "color": "#e6194b"}]                    # so the per-region scope isn't pruned
     win._refresh_library_tab()
     tbl = win.lib_flist_table
     names = {tbl.item(r, 0).text() for r in range(tbl.rowCount())}
@@ -3933,3 +3955,18 @@ def test_gui_compartments_dialog_creates_three_grouped_regions(win):
         win._close_analysis(ad)
     win._undo()
     assert win.regions == []
+
+
+def test_gui_feature_table_rows_stay_with_their_peak_after_sort(win):
+    win._pending_pick_region = None
+    win._on_peaks(M.pick_and_build(win.ds, 3.0, 0.01, win.ppm, win.reduce))
+    t = win.feat_table
+    by_mz = {f"{p['mz']:.4f}": p for p in win.peaks}
+    for col in (0, 2, 3):
+        for order in (QtCore.Qt.AscendingOrder, QtCore.Qt.DescendingOrder):
+            t.sortItems(col, order)
+            for r in range(t.rowCount()):
+                p = by_mz[t.item(r, 0).text()]
+                assert abs(win._feat_mz_at(r) - p["mz"]) < 1e-3
+                assert t.item(r, 1).text() == (win.annotate(p["mz"]) or "—")
+    t.sortItems(0, QtCore.Qt.AscendingOrder)

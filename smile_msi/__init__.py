@@ -1,5 +1,5 @@
 """smile_msi (bare-bones): in-silico m/z -> lipid annotation for MALDI-MSI."""
-__version__ = "2.0.0"            # single source of truth (pyproject reads this; see update check)
+__version__ = "2.1.0"            # single source of truth (pyproject reads this; see update check)
 APP_NAME = "SMILE MSI"           # user-facing app name (menu bar, Dock, window titles, About)
 
 from .lipiddb import Lipid, build_database

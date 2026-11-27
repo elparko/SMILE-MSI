@@ -300,9 +300,13 @@ def make_handler(state: ChatState, token: str, port: int):
             if url.path == "/api/config":
                 new = {k: body[k] for k in ("provider", "model", "base_url", "effort", "vision",
                                             "approve_scripts") if k in body}
+                provider_changed = bool(new.get("provider")) and new["provider"] != state.config.get("provider")
+                url_changed = "base_url" in new and new["base_url"] != state.config.get("base_url")
+                if provider_changed or url_changed:
+                    state.config.pop("api_key", None)
                 if body.get("api_key"):
                     new["api_key"] = str(body["api_key"]).strip()
-                if new.get("provider") and new["provider"] != state.config.get("provider"):
+                if provider_changed:
                     state.config.pop("model", None)
                 state.config.update(new)
                 state.new_conversation()

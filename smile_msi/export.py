@@ -446,9 +446,16 @@ def _add_side_panel(fig, *, x0, style, accent, title, subtitle, mean_spectrum, m
     has_leg = bool(legend)
 
     # slot heights (figure fraction); centre the whole block vertically in the margin
-    TITLE = 0.046 if has_title else 0.0
-    SUB = 0.032 if has_sub else 0.0
+    fig_h_in = fig.get_figheight()
+
+    def line_h(pt):
+        return pt * 1.4 / 72.0 / fig_h_in
+
+    TITLE = max(0.046, line_h(type_pt("title", width_in))) if has_title else 0.0
+    SUB = max(0.032, line_h(type_pt("subtitle", width_in))) if has_sub else 0.0
     GAP = 0.020 if (has_title and (has_spec or has_leg)) else 0.0
+    if has_spec:
+        GAP += line_h(type_pt("annotation", width_in))
     SPEC = 0.26 if has_spec else 0.0
     XLAB = 0.046 if has_spec else 0.0          # room for the spectrum's m/z axis labels
     row_h = 0.040

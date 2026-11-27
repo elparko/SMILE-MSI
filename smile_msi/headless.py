@@ -63,7 +63,7 @@ def resolve_session_ref(ref: str) -> str:
     file stem, its display name (``slide.imzML``), or the source dataset path it was saved
     on. Raises ``FileNotFoundError`` naming the available sessions when nothing matches."""
     ref = str(ref)
-    if os.path.isfile(ref):
+    if os.path.isfile(ref) and not ref.lower().endswith(".imzml"):
         return ref
     if os.path.isfile(ref + ".json"):
         return ref + ".json"
@@ -302,6 +302,7 @@ class Slide:
     api: object
     data: dict = field(default_factory=dict)
     session_path: str = ""
+    note: str = ""
 
     @property
     def source(self) -> str:
@@ -320,6 +321,8 @@ class Slide:
         out["resolved_groups"] = {name: int(mask.sum())
                                   for name, mask in self.api.groups.items()}
         out["working_features"] = len(self.api.get_features())
+        if self.note:
+            out["note"] = self.note
         return out
 
 
@@ -364,12 +367,28 @@ def open_slide(ref: str, *, stride: int = 1, dense: bool = False, progress=None)
     managed sample name, or the source ``.imzML`` path). A dataset path with no saved
     session is also accepted: it opens the slide with engine defaults and no regions."""
     src = str(ref)
-    if src.lower().endswith(".imzml") and os.path.isfile(src):
-        try:
-            path = resolve_session_ref(src)
-        except FileNotFoundError:
-            ds = open_dataset(src, stride=stride, dense=dense, progress=progress)
-            return bind(ds, {"source": src})
+    if src.lower().endswith(".imzml"):
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f"imzML file not found: {src!r}")
+        ds = open_dataset(src, stride=stride, dense=dense, progress=progress)
+        found = None
+        if int(stride) == 1:
+            with contextlib.suppress(Exception):
+                found = session.resolve_session_path(
+                    src, library.dataset_fingerprint(ds), ds.n_pixels)
+        if not found or not os.path.exists(found):
+            slide = bind(ds, {"source": src})
+            slide.note = (f"no saved session found for {os.path.basename(src)}; "
+                          "opened with defaults")
+            return slide
+        data = session.load_session(found)
+        old = str(data.get("source") or "")
+        data["source"] = src
+        if old and old != src:
+            for rg in data.get("named_regions") or []:
+                if rg.get("sample") == old:
+                    rg["sample"] = src
+        return bind(ds, data, session_path=found)
     else:
         path = resolve_session_ref(ref)
     data = session.load_session(path)

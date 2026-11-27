@@ -7,6 +7,7 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .. import (spatial, imaging)
+from .ionannotations import LEGEND_GAP_PX
 from .common import (PIXEL_COLORS, ROI_COLOR, colormap, _spectrum_view, SpectrumViewBox,
                      lock_legend, fill_table, hex_to_rgba, ControlBar, dark_image_view,
                      pick_and_build, find_spatial, enable_pinch_zoom, tool_button,
@@ -73,8 +74,24 @@ class IonTabMixin:
 
     def _fit_image_view(self):
         """Fit the whole ion image back into the view (undo any zoom/pan)."""
-        if getattr(self, "iv", None) is not None:
-            self.iv.view.autoRange()
+        iv = getattr(self, "iv", None)
+        if iv is None:
+            return
+        annot = getattr(self, "ion_annot", None)
+        reserve = annot.legend_height() if annot is not None else 0.0
+        if reserve > 0:
+            reserve += LEGEND_GAP_PX
+        item = iv.imageItem
+        vb = iv.view
+        h_px = vb.height()
+        if reserve <= 0 or item.image is None or h_px <= reserve + 20:
+            vb.autoRange()
+            return
+        w_d, h_d = item.width(), item.height()
+        w_px = vb.width()
+        scale = min(w_px / w_d, (h_px - reserve) / h_d)
+        extra = reserve / scale
+        vb.setRange(QtCore.QRectF(0, 0, w_d, h_d + extra), padding=0)
 
     def _pick_roi_color(self):
         """Let the user recolor the ROI drawing tool (the rich picker seeded with the current)."""
@@ -1964,9 +1981,13 @@ class IonTabMixin:
         the list + selector stale when the exception was swallowed by the flow runner)."""
         def cell(p, key, fmt):
             v = p.get(key)
-            return format(v, fmt) if isinstance(v, (int, float)) and v == v else "—"
+            return fmt(v) if isinstance(v, (int, float)) and v == v else "—"
+        def intensity_text(v):
+            if abs(v) >= 100:
+                return f"{v:,.0f}"
+            return f"{v:.2f}" if abs(v) >= 1 else f"{v:.3g}"
         rows = [(f"{p['mz']:.4f}", self.annotate(p["mz"]) or "—",
-                 cell(p, "intensity", ".0f"), cell(p, "snr", ".1f")) for p in self.peaks]
+                 cell(p, "intensity", intensity_text), cell(p, "snr", lambda v: f"{v:.1f}")) for p in self.peaks]
         self._feat_repopulating = True
         try:
             fill_table(self.feat_table, ["m/z", "lipid", "intensity", "S/N"], rows)
@@ -2231,6 +2252,8 @@ class IonTabMixin:
             # setting, NOT the per-feature contrast window — so dragging the intensity-window /
             # histogram handles changes the displayed contrast but never moves the peak readout.
             self._show_scale_legend([(mz, None, imaging.relative_max(img, high))])
+            if auto:
+                self._fit_image_view()
             lab = self.annotate(mz)
             self._set_ion_tab_caption(f"m/z {mz:.3f}")
             self.statusBar().showMessage(f"m/z {mz:.4f}  {lab}".strip())
@@ -2495,6 +2518,9 @@ class IonTabMixin:
         # bounce the histogram.
         self.iv.setImage(out, autoLevels=False, levels=(0, 255),
                          autoRange=False, autoHistogramRange=False)
+        if getattr(self, "_overlay_fit_pending", False):
+            self._overlay_fit_pending = False
+            self._fit_image_view()
 
     def save_ion_image(self):
         """Open the Export hub scoped to the current ion view — single ion image (with the

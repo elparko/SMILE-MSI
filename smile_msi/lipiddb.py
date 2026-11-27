@@ -27,6 +27,11 @@ class Lipid:
     # Elemental composition {'C':.., 'H':.., ...}. Excluded from eq/hash so Lipid
     # stays hashable; carried so isotope patterns use the real formula, not a proxy.
     formula: dict = field(default_factory=dict, compare=False, hash=False)
+    # Number of independently ionisable acidic sites (sialic acids, sulfates, …) — the
+    # maximum |z| the annotator may enumerate for this record beyond the per-class table
+    # in match.py. 1 for the in-silico lipids (their multiply-charged classes are listed
+    # there); set by glycan.build_glycan_database per composition.
+    charge_sites: int = field(default=1, compare=False, hash=False)
 
 
 # ----- glycerophospholipid class templates -----------------------------------

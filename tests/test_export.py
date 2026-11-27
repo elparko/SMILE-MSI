@@ -809,3 +809,19 @@ def test_apply_colormap_shared_anchor_keeps_faint_dim():
     # with NO shared anchor each is auto-stretched to its own max → comparable means
     faint_auto = export.imaging.apply_colormap(_cell(2.0), "inferno", 0, 100, 99)
     assert faint_auto.mean() > faint.mean()
+
+
+def test_side_panel_subtitle_and_spectrum_caption_do_not_overlap(ion):
+    img, axis, spec = ion
+    long_name = "PE(O-38:4) [M-H]- sodiated very long lipid name"
+    for dpi, width in ((90, 7.0), (200, 5.0), (120, 10.0)):
+        fig = export.render_ion_panel(img, mz=700.0, label=long_name, title="Lipid X",
+                                      subtitle=long_name, cmap="inferno",
+                                      mean_spectrum=(axis, spec), width_in=width, dpi=dpi)
+        fig.canvas.draw()
+        rend = fig.canvas.get_renderer()
+        texts = {t.get_text(): t for ax in fig.axes for t in ax.texts}
+        sub = next(t for k, t in texts.items() if k.startswith("PE(O-38:4)"))
+        cap = texts["mean spectrum"]
+        a, b = sub.get_window_extent(rend), cap.get_window_extent(rend)
+        assert not a.overlaps(b), (dpi, width, a, b)

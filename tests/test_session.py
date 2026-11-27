@@ -100,3 +100,9 @@ def test_build_session_carries_preprocessing_and_calibration(tmp_path):
     assert back["preprocessing"] == cfg and back["calibration"]["verified"] is True
     empty = session.build_session(source="/x/s.imzML", settings={}, peaks=[])
     assert empty["preprocessing"] is None and empty["calibration"] is None
+
+
+def test_build_session_keeps_a_region_without_a_color():
+    data = session.build_session(source="/x/s.imzML", settings={}, peaks=[],
+                                 named_regions=[{"name": "Region 1", "mask": [0, 1]}])
+    assert data["named_regions"][0]["color"] == "#888888"

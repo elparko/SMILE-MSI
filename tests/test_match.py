@@ -119,22 +119,41 @@ def test_mass_accuracy_overrides_a_big_prior():
 
 def test_negative_adduct_prior_tiebreak():
     """Two candidates, identical neutral mass / tissue prior / adduct [M-H]-: the one whose
-    class is in the [M-H]- adduct-prior table (PE) beats the one that isn't (PC) by exactly
-    the (tolerance-scaled) adduct-prior bonus. [M-H]- is enumerated for every class, so the
-    bonus — not gating — decides the order. (Cl/formate/acetate are now class-gated so their
-    enumerated set equals their prior set — the exotic-adduct gate is covered by
-    :func:`test_exotic_adducts_gated_to_chemical_classes`.)"""
+    class is in the [M-H]- adduct-prior table (PE) beats the one that isn't (HexCer, which
+    can weakly deprotonate via hydroxyl/amide protons though Cl/HCOO/CH3COO are preferred)
+    by exactly the (tolerance-scaled) adduct-prior bonus."""
     obs = 720.0
     tol = 5.0
     bonus = tol * PRIOR_WINDOW_FRAC * 0.15
     db = [
         _lipid_for_ion("favored", "PE", obs, "[M-H]-", 0.6),
-        _lipid_for_ion("plain", "PC", obs, "[M-H]-", 0.6),
+        _lipid_for_ion("plain", "HexCer", obs, "[M-H]-", 0.6),
     ]
     ann = Annotator(mode="negative", ppm_tol=tol, db=db)
     res = ann.annotate_mz(obs)
     assert res[0].lipid.name == "favored"
     assert math.isclose(res[0].score - res[1].score, bonus, abs_tol=TOL)
+
+
+def test_quaternary_choline_classes_never_enumerate_deprotonated_mh():
+    """Quaternary-ammonium choline lipids (PC, PC-O, LPC, SM) have no acidic proton to lose
+    and never form [M-H]- in negative mode (they ionize as [M-CH3]-, [M+Cl]-, [M+HCOO]-, or
+    [M+CH3COO]-)."""
+    db = [
+        Lipid("PC 34:1", "PC", 759.5778, 0.8, formula={}),
+        Lipid("PC-O 34:5", "PC-O", 737.5359, 0.7, formula={}),
+        Lipid("LPC 16:0", "LPC", 495.3325, 0.5, formula={}),
+        Lipid("SM 42:2", "SM", 812.6771, 0.9, formula={}),
+        Lipid("PE-O 36:5", "PE-O", 723.5203, 0.8, formula={}),
+    ]
+    ann = Annotator(mode="negative", ppm_tol=5.0, db=db)
+    by_class = {}
+    for _m, add, lip in ann._index:
+        by_class.setdefault(lip.lipid_class, set()).add(add)
+    for cls in ("PC", "PC-O", "LPC", "SM"):
+        assert "[M-H]-" not in by_class.get(cls, set())
+        assert "[M-CH3]-" in by_class.get(cls, set())
+    assert "[M-H]-" in by_class["PE-O"]
 
 
 def test_positive_adduct_prior_tiebreak():

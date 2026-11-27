@@ -69,7 +69,7 @@ class StepDef:
     produces: set = field(default_factory=set)
     params: list = field(default_factory=list)
     targets: set = field(default_factory=lambda: {"slide"})
-    result_kind: str = "table"      # features|segmentation|stats|table|components|classifier|embedding
+    result_kind: str = "table"      # features|segmentation|stats|table|components|classifier|embedding|lipizones
     view: str = "Ion image"         # reveal_view() label to surface the result live
     help: str = ""
     uses_mask: bool = False         # run() honours inp["mask"] → offer a per-step "Restrict to ROI"
@@ -308,6 +308,60 @@ def _run_segment(ds, inp, p):
                                     random_state=_seed(p))
     return spatial.segment(ds, mzs, n_clusters=nc, tol_ppm=p["tol_ppm"], norm=p["norm"], mask=mask,
                            random_state=_seed(p))
+
+
+def _run_lipizones(ds, inp, p):
+    """Hierarchical lipid territories (lipizones) over the feature set — see
+    :mod:`smile_msi.lipizones`. ``inp["peak_labels"]`` (optional, aligned to ``mzs``) names the
+    features in the readouts."""
+    from . import lipizones
+    return lipizones.lipizones(
+        ds, inp["mzs"], method=str(p.get("method", "euclid")),
+        max_depth=int(p.get("max_depth", 6)), min_size=int(p.get("min_size", 0)),
+        min_reproducibility=float(p.get("min_reproducibility", 0.5)),
+        min_coherence=float(p.get("min_coherence", 0.2)),
+        validation=p.get("validation", "auto"), validator=p.get("validator", "centroid"),
+        n_components=int(p.get("n_components", 10)),
+        spatial_weighting=bool(p.get("spatial_weighting", True)),
+        embed=p.get("embed", "tsne"), embed_sample=int(p.get("embed_sample", 3000)),
+        tol_ppm=p["tol_ppm"], norm=p["norm"], mask=inp.get("mask"),
+        K=int(p.get("K", 60)), min_diff_lipids=int(p.get("min_diff_lipids", 2)),
+        min_fc=float(p.get("min_fc", 0.2)), min_accuracy=float(p.get("min_accuracy", 0.6)),
+        combinations=int(p.get("combinations", 20)),
+        feature_selection=bool(p.get("feature_selection", False)),
+        harmony=bool(p.get("harmony", True)),
+        peak_labels=inp.get("peak_labels"), progress=inp.get("progress"))
+
+
+def _lipizone_obj(r):
+    from . import lipizones
+    return lipizones.as_lipizones(r)
+
+
+def _lipizone_table(r):
+    lz = _lipizone_obj(r)
+    return None if lz is None else lz.table()
+
+
+def _lipizone_summary(r):
+    lz = _lipizone_obj(r)
+    return "" if lz is None else lz.summary()
+
+
+def _lipizone_rep(r, n, ds=None):
+    """The top marker ion of each finest lipizone (largest first), for the report bundle."""
+    lz = _lipizone_obj(r)
+    if lz is None:
+        return []
+    out, seen = [], set()
+    for nid in sorted(lz.leaves, key=lambda k: -lz.nodes[k].size):
+        for mz, z in lz.markers(nid, 1):
+            if mz not in seen:
+                seen.add(mz)
+                out.append((float(mz), lz.nodes[nid].name, float(z)))
+        if len(out) >= int(n):
+            break
+    return out
 
 
 def _run_roi_comparison(ds, inp, p):
@@ -653,11 +707,94 @@ def _shap_rep_ions(r, n, ds=None):
     return [(float(r.peaks[j]), "", float(best[j])) for j in order]
 
 
+def _annotation_db(p):
+    """The database a step's identification params select: ``None`` (built-in lipids), the
+    N-glycan composition space, or both merged. ``species`` / ``derivatization`` /
+    ``reducing_end`` shape the glycan space (see :func:`smile_msi.glycan.build_glycan_database`)."""
+    which = p.get("database", "lipids")
+    if which == "lipids":
+        return None
+    from .glycan import build_glycan_database
+    gly = build_glycan_database(species=p.get("species", "human"),
+                                derivatization=p.get("derivatization", "native"),
+                                reducing_end=p.get("reducing_end", "free"))
+    if which == "N-glycans":
+        return gly
+    from .lipiddb import build_database
+    return build_database() + gly
+
+
 def _run_annotate(ds, inp, p):
     from . import annotate
     return annotate.build_feature_list(ds, inp["mzs"], mode=p.get("mode", "negative"),
                                        match_ppm=p.get("match_ppm", 5.0),
-                                       image_ppm=p.get("image_ppm", 10.0), norm=p["norm"])
+                                       image_ppm=p.get("image_ppm", 10.0), norm=p["norm"],
+                                       db=_annotation_db(p))
+
+
+# ---- N-glycans: composition readouts along the biosynthetic pathway (glycan.py) --------
+def _glycan_readouts(ds, inp, p):
+    """Per-pixel readout matrix (trait indices + enzyme-flux log-ratios) for the feature set,
+    with each m/z matched to a glycan composition at the step's identification settings."""
+    from . import glycan, spatial
+    mzs = list(inp["mzs"])
+    comps = glycan.feature_compositions(
+        mzs, mode=p.get("mode", "positive"), ppm=float(p.get("id_ppm", 5.0)),
+        species=p.get("species", "human"), derivatization=p.get("derivatization", "native"),
+        reducing_end=p.get("reducing_end", "free"))
+    if not any(c is not None and c.cls for c in comps):
+        raise ValueError("no feature in the set matches an N-glycan composition at these "
+                         "identification settings (mode / tolerance / species)")
+    X = spatial.feature_matrix(ds, mzs, tol_ppm=p["tol_ppm"], norm=p.get("norm", "tic"))
+    R = glycan.readout_matrix(X, comps, pseudocount=p.get("pseudocount") or None)
+    R.attrs["compositions"] = [(float(m), c.label if c else "") for m, c in zip(mzs, comps)]
+    return R
+
+
+def _run_glycan_profile(ds, inp, p):
+    from . import glycan
+    R = _glycan_readouts(ds, inp, p)
+    out = glycan.group_summary(R, inp["labels"], inp["names"], stat=p.get("stat", "median"))
+    out.attrs["compositions"] = R.attrs["compositions"]
+    return out
+
+
+def _run_glycan_comparison(ds, inp, p):
+    from . import glycan
+    R = _glycan_readouts(ds, inp, p)
+    out = glycan.compare_readouts(
+        R, inp["mask_a"], inp["mask_b"],
+        a_label=inp.get("a_label", "Group A"), b_label=inp.get("b_label", "Group B"),
+        samples=inp.get("samples"), method=p.get("method", "mwu"))
+    out.attrs["compositions"] = R.attrs["compositions"]
+    return out
+
+
+def _glycan_profile_table(r):
+    t = r.reset_index()
+    return t
+
+
+def _glycan_summary(r):
+    n = len([c for _, c in r.attrs.get("compositions", []) if c])
+    return f"{n} glycan compositions → {len(r)} readouts"
+
+
+def _p_glycan_id():
+    """Identification params shared by the glycan steps (the composition match)."""
+    return [ParamSpec("mode", "Adduct mode", "choice", "positive", choices=["positive", "negative"],
+                      help="Released N-glycans fly as [M+Na]+/[M+K]+ in positive mode; sialylated "
+                           "and sulfated ones also as [M-H]-/[M-2H]2- in negative mode."),
+            ParamSpec("id_ppm", "ID tol (ppm)", "float", 5.0, lo=1, hi=30, step=1,
+                      help="Mass window for matching each m/z to a composition."),
+            ParamSpec("species", "Species", "choice", "human",
+                      choices=["human", "mouse", "rat", "pig", "rabbit", "bovine"],
+                      help="Non-primate mammals add NeuGc and alpha-Gal-capped compositions."),
+            ParamSpec("derivatization", "Sialic-acid chemistry", "choice", "native",
+                      choices=["native", "ethyl-ester", "amidation", "dimethylamidation"],
+                      help="On-tissue sialic-acid stabilisation applied before imaging, if any."),
+            ParamSpec("reducing_end", "Reducing end", "choice", "free",
+                      choices=["free", "reduced", "2-AB", "procainamide"])]
 
 
 def _auc_keep(auc, direction, cut):
@@ -905,6 +1042,80 @@ _register(StepDef(
     run=_run_segment,
     produce=lambda r: {"segmentation": r},
     summary=lambda r: f"{int(r.n_clusters)} clusters (silhouette {r.silhouette:.2f})"))
+
+_register(StepDef(
+    id="lipizones", name="Lipizones (hierarchical lipid territories)", category="Segmentation",
+    needs={"feature_set"}, produces=set(), targets={"slide"}, uses_mask=True,
+    result_kind="lipizones", view="Segmentation",
+    help="Split the tissue into a tree of lipid territories (lipizones), with the mouse-brain "
+         "lipid atlas' own method (EUCLID) or a lighter bisection. Shows every pixel as a dot "
+         "coloured by lipizone, with a t-SNE inset.",
+    description="Lipizones as the mouse-brain lipid atlas makes them (EUCLID, La Manno lab): "
+                "seeded NMF of the lipids, Harmony across sections, then recursive cuts made by "
+                "k-means + backSPIN on the lipid profiles. A cut is kept when enough lipids "
+                "differ between its halves, it holds across sections (one section: its halves "
+                "form territories) and a boosted classifier transfers it to held-out tissue. "
+                "The Bisect method is a lighter alternative gated by spatial coherence and "
+                "held-out reproducibility. Browse the tree level by level as a dot map, read "
+                "each split's lipids and each lipizone's markers, and turn any level into "
+                "regions or a segmentation.",
+    params=[ParamSpec("method", "Method", "choice", "euclid", choices=["euclid", "bisect"],
+                      help="euclid = the atlas authors' pipeline (EUCLID); bisect = PCA + "
+                           "2-means bisection with spatial and held-out gates (faster)."),
+            ParamSpec("max_depth", "Levels (max depth)", "int", 6, lo=1, hi=12, step=1,
+                      help="How many times a territory may be split; at most 2^levels "
+                           "lipizones. EUCLID's ids have six levels."),
+            ParamSpec("min_size", "Min lipizone size (px, 0 = auto)", "int", 0, lo=0,
+                      hi=1_000_000, step=10,
+                      help="Smallest lipizone that may be split. 0 = EUCLID's 150 pixels; for "
+                           "bisect 0.4 % of the tissue, at least 20 pixels."),
+            ParamSpec("K", "k-means clusters per cut (EUCLID)", "int", 60, lo=6, hi=200, step=1,
+                      help="Over-clustering whose centroids backSPIN cuts in two."),
+            ParamSpec("min_diff_lipids", "Differential lipids per cut (EUCLID)", "int", 2, lo=0,
+                      hi=100, step=1,
+                      help="A cut needs more than this many lipids differing between its halves "
+                           "(Mann-Whitney, BH q < 0.05, |log2 FC| above the next setting)."),
+            ParamSpec("min_fc", "Min |log2 FC| (EUCLID)", "float", 0.2, lo=0.0, hi=5.0, step=0.05),
+            ParamSpec("min_accuracy", "Min held-out accuracy (EUCLID)", "float", 0.6, lo=0.0,
+                      hi=1.0, step=0.05,
+                      help="The boosted classifier must reproduce the cut on held-out tissue "
+                           "at least this accurately."),
+            ParamSpec("combinations", "Factor combinations tried (EUCLID)", "int", 20, lo=1,
+                      hi=200, step=1),
+            ParamSpec("harmony", "Harmony across sections (EUCLID)", "bool", True,
+                      help="Batch-correct the NMF embedding across tissue sections."),
+            ParamSpec("feature_selection", "EUCLID feature selection", "bool", False,
+                      help="Keep only spatially structured, section-consistent lipids "
+                           "(Moran's I and variance scores), as EUCLID's preprocessing does."),
+            ParamSpec("min_reproducibility", "Min held-out transfer (ARI, bisect)", "float", 0.5,
+                      lo=0.0, hi=1.0, step=0.05,
+                      help="A model trained on half the tissue must reproduce the split on the "
+                           "other half at least this well (adjusted Rand index)."),
+            ParamSpec("min_coherence", "Min spatial coherence", "float", 0.2, lo=0.0, hi=1.0,
+                      step=0.05,
+                      help="Neighbouring pixels must share a side of the split more often than "
+                           "chance (kappa). Rejects salt-and-pepper splits; 0 turns it off. "
+                           "EUCLID uses it on a single section, in place of its continuity "
+                           "test across sections."),
+            ParamSpec("validation", "Held-out tissue (bisect)", "choice", "auto",
+                      choices=["auto", "sections", "blocks", "none"],
+                      help="auto = whole tissue sections when the slide has two or more, else "
+                           "a checkerboard of spatial blocks. none = split on size alone."),
+            ParamSpec("validator", "Split validator (bisect)", "choice", "centroid",
+                      choices=["centroid", "boosted"],
+                      help="centroid = nearest-centroid rule in the split's embedding (fast); "
+                           "boosted = gradient-boosted classifier on the lipids (slower)."),
+            ParamSpec("spatial_weighting", "Weight lipids by spatial coherence (bisect)", "bool", True,
+                      help="Weight each lipid by its spatial autocorrelation inside the "
+                           "territory being split, so noise can't outvote a coherent lipid."),
+            ParamSpec("n_components", "PCs per split (bisect)", "int", 10, lo=2, hi=50, step=1),
+            ParamSpec("embed", "Embedding inset", "choice", "tsne", choices=["tsne", "umap", "none"]),
+            ParamSpec("embed_sample", "Embedded pixels", "int", 3000, lo=500, hi=50000, step=500),
+            _p_tol(), _p_norm()],
+    run=_run_lipizones,
+    to_table=_lipizone_table,
+    rep_ions=_lipizone_rep,
+    summary=_lipizone_summary))
 
 _register(StepDef(
     id="roi_comparison", name="Region comparison (A vs B)", category="Statistics",
@@ -1276,6 +1487,15 @@ _register(StepDef(
     params=[ParamSpec("mode", "Adduct mode", "choice", "negative", choices=["negative", "positive"]),
             ParamSpec("match_ppm", "Match tol (ppm)", "float", 10.0, lo=1, hi=50, step=1),
             ParamSpec("image_ppm", "Image tol (ppm)", "float", 10.0, lo=1, hi=50, step=1),
+            ParamSpec("database", "Database", "choice", "lipids",
+                      choices=["lipids", "N-glycans", "lipids + N-glycans"],
+                      help="In-silico lipid classes, the N-glycan composition space, or both."),
+            ParamSpec("species", "Species (glycans)", "choice", "human",
+                      choices=["human", "mouse", "rat", "pig", "rabbit", "bovine"]),
+            ParamSpec("derivatization", "Sialic-acid chemistry", "choice", "native",
+                      choices=["native", "ethyl-ester", "amidation", "dimethylamidation"]),
+            ParamSpec("reducing_end", "Reducing end (glycans)", "choice", "free",
+                      choices=["free", "reduced", "2-AB", "procainamide"]),
             _p_norm()],
     run=_run_annotate,
     to_table=lambda r: r,
@@ -1326,9 +1546,54 @@ for _cid, _name, _view, _blurb in [
 # --------------------------------------------------------------------------- #
 # accessors
 # --------------------------------------------------------------------------- #
+_register(StepDef(
+    id="glycan_profile", name="Glycan profile (traits & enzyme flux per group)", category="Glycans",
+    needs={"groups", "feature_set"}, produces=set(), targets={"slide"},
+    result_kind="table", view="Discriminating && ROI stats",
+    help="Match the feature set to N-glycan compositions and summarise each group's glycan "
+         "processing state: class fractions, trait indices and enzyme-flux ratios.",
+    description="Composition-level glycan readouts per labelled group. Each m/z is matched to a "
+                "monosaccharide composition (never a structure); the per-pixel readouts are then "
+                "summarised per group: oligomannose / paucimannose / hybrid / complex fractions, "
+                "mean mannose (MAN1 trimming), fucosylation / sialylation / HNK-1 indices, and "
+                "log2 product/substrate ratios along the biosynthetic pathway (Man5/Man9 = "
+                "mannosidase-I flux, FA2G2/A2G2 = FUT8, …). Incomplete Golgi processing and "
+                "altered terminal decoration read out on different rows.",
+    params=[ParamSpec("stat", "Group summary", "choice", "median", choices=["median", "mean"]),
+            ParamSpec("pseudocount", "Flux pseudocount", "float", 0.0, lo=0, hi=1e9, step=1,
+                      help="Added to both ends of a flux ratio; 0 = 1 % of the pixel's glycan signal."),
+            *_p_glycan_id(), _p_tol(), _p_norm()],
+    run=_run_glycan_profile,
+    to_table=_glycan_profile_table,
+    summary=_glycan_summary))
+
+_register(StepDef(
+    id="glycan_comparison", name="Glycan readouts (A vs B)", category="Glycans",
+    needs={"ab", "feature_set"}, produces=set(), targets={"slide"},
+    result_kind="table", view="Discriminating && ROI stats",
+    help="Compare every glycan readout (class fractions, trait indices, enzyme-flux ratios) "
+         "between two groups with the same exact AUC + test as the Region comparison.",
+    description="A-vs-B test on the composition-level glycan readouts rather than on single ions. "
+                "Each readout (oligomannose fraction, mean mannose, sialylation index, HNK-1 "
+                "fraction, per-enzyme flux log-ratios …) gets the exact rank-based AUC, the chosen "
+                "test and a BH q-value across readouts; with per-ROI replicates the test runs "
+                "across replicates, not pixels. A shift in the processing rows with unchanged "
+                "decoration rows (or the reverse) separates the two mechanisms a phenotype can "
+                "come from.",
+    params=[ParamSpec("method", "Statistical test", "choice", "mwu",
+                      choices=["mwu", "welch", "student"]),
+            ParamSpec("pseudocount", "Flux pseudocount", "float", 0.0, lo=0, hi=1e9, step=1,
+                      help="Added to both ends of a flux ratio; 0 = 1 % of the pixel's glycan signal."),
+            *_p_glycan_id(), _p_tol(), _p_norm()],
+    run=_run_glycan_comparison,
+    to_table=lambda r: r,
+    summary=lambda r: (f"{int((r['q_value'] < 0.05).sum()) if 'q_value' in r else 0} of {len(r)} "
+                       f"readouts at q<0.05 ({r.attrs.get('unit', 'pixel')} units)")))
+
+
 # Category display order for the "+ Add step" menu.
 CATEGORIES = ["Peaks", "Segmentation", "Statistics", "Co-localization", "Multivariate",
-              "Annotation", "Cohort"]
+              "Annotation", "Glycans", "Cohort"]
 
 
 def step_def(type_id: str) -> StepDef | None:

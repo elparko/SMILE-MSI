@@ -37,6 +37,7 @@ You are writing a short **Python script** that analyses one loaded mass-spectrom
 - `set_features(features)` — Set the working feature set later steps default to (m/z floats or peak dicts).
 - `get_features()` — The current working feature set (list of m/z floats).
 - `segment(features=None, n_clusters: int = 0, spatial: bool = True, spatial_sigma: float = 1.0, mask=None)` — Cluster pixels into regions (``n_clusters=0`` → auto by silhouette). Sets
+- `lipizones(features=None, max_depth: int = 6, min_size: int = 0, min_reproducibility: float = 0.5, min_coherence: float = 0.2, validation: str = 'auto', mask=None, peak_labels=None, **params)` — Hierarchical lipid territories (lipizones) → a `Lipizones` tree. `method='euclid'` (default) runs the mouse-brain atlas' EUCLID pipeline (`K`, `min_diff_lipids`, `min_fc`, `min_accuracy`, `combinations`, `harmony`, `feature_selection` pass through `**params`); `method='bisect'` the lighter PCA bisection. `.euclid_id(node)` gives EUCLID's six-digit id and `.node_colors('atlas')` its colours. Read it per level with `.level_nodes(k)`, `.labels_at(k)`, `.label_image(k)`, `.table(k)`, `.tree_table()`; `.to_segmentation(k)` hands a level to the region tools. `smile_msi.lipizones.figure(lz)` renders the atlas-style dot map + t-SNE inset; `smile_msi.lipizones.lipizones_joint([ds1, ds2], mzs, names=[...], learn_on=[...])` builds one shared tree over several sections (with `learn_on`, EUCLID learns on those samples and transfers the tree to the rest) and `smile_msi.lipizones.sample_composition(results, level, groups={...})` tabulates each sample's share per lipizone.
 - `compare(a, b, features=None, method: str = 'mwu', samples=None)` — Per-ion comparison of two groups A vs B (AUC + signed log2_fc + test) → DataFrame.
 - `discriminating(features=None, groups=None, top_n: int = 15)` — Top ions enriched in each group vs the rest (one-vs-rest AUC + FDR) → {group: df}.
 - `multigroup(features=None, groups=None, method: str = 'kruskal')` — Per-ion test across 3+ groups (Kruskal-Wallis or ANOVA) → DataFrame.
@@ -49,7 +50,9 @@ You are writing a short **Python script** that analyses one loaded mass-spectrom
 - `nmf(features=None, n_components: int = 5)` — Non-negative matrix factorization (additive parts) score images + loadings.
 - `plsda(features=None, groups=None, n_components: int = 2, orthogonal: bool = False)` — Supervised PLS-DA / OPLS-DA classification; ranks ions by VIP.
 - `embedding(features=None, method: str = 'umap')` — 2-D pixel embedding (UMAP / t-SNE) + molecular-similarity tissue map.
-- `annotate(features=None, mode: str = 'negative', match_ppm: float = 5.0, image_ppm: float = 10.0)` — Match the feature set to the lipid database (isotopes + adducts + confidence) → DataFrame.
+- `annotate(features=None, mode: str = 'negative', match_ppm: float = 5.0, image_ppm: float = 10.0, database: str = 'lipids', species: str = 'human', derivatization: str = 'native', reducing_end: str = 'free')` — Match the feature set to the database (isotopes + adducts + confidence) → DataFrame. `database` = `'lipids'`, `'N-glycans'` or `'lipids + N-glycans'`.
+- `glycan_profile(features=None, groups=None, mode: str = 'positive', id_ppm: float = 5.0, species: str = 'human', stat: str = 'median', **params)` — Per-group N-glycan readouts: class fractions, trait indices (mean mannose, fucosylation / sialylation / HNK-1 …) and enzyme-flux log-ratios along the biosynthetic pathway → DataFrame (rows = readouts, columns = groups).
+- `glycan_comparison(a, b, features=None, mode: str = 'positive', id_ppm: float = 5.0, species: str = 'human', method: str = 'mwu', samples=None, **params)` — A-vs-B test on every glycan readout (AUC + test + BH q across readouts; across replicates when `samples` is given) → DataFrame.
 - `run(step_id, features=None, groups=None, mask=None, target_mz=None, **params)` — Run any registered analysis by id (see the guide's step table) with raw params —
 - `region(name)` — The boolean pixel mask of a named region/ROI.
 - `group(name)` — The boolean pixel mask of a named group (the union of its tagged ROIs).
@@ -71,6 +74,7 @@ Every analysis is also reachable by id through `run()` (forward-compatible escap
 
 **Segmentation**
 - `auto_segment` — Cluster pixels into regions. 0 clusters = auto-pick by silhouette. _(needs: feature_set; params: n_clusters, spatial, spatial_sigma, tol_ppm, norm)_
+- `lipizones` — Split the tissue into a tree of lipid territories (lipizones), with the mouse-brain lipid atlas' own method (EUCLID) or a lighter bisection. Shows every pixel as a dot coloured by lipizone, with a t-SNE inset. _(needs: feature_set; params: method, max_depth, min_size, K, min_diff_lipids, min_fc, min_accuracy, combinations, harmony, feature_selection, min_reproducibility, min_coherence, validation, validator, spatial_weighting, n_components, embed, embed_sample, tol_ppm, norm)_
 
 **Statistics**
 - `roi_comparison` — Per-ion comparison of two groups (AUC + fold-change + test). Each named sub-ROI is a replicate. _(needs: ab, feature_set; params: method, save_lists, max_q, tol_ppm, norm)_
@@ -101,7 +105,9 @@ Every analysis is also reachable by id through `run()` (forward-compatible escap
 - `embedding` — 2-D pixel embedding + molecular-similarity tissue map. _(needs: feature_set; params: method, tol_ppm, norm)_
 
 **Annotation**
-- `annotate` — Match the feature set to the lipid database (isotopes + adducts + confidence). _(needs: feature_set; params: mode, match_ppm, image_ppm, norm)_
+- `annotate` — Match the feature set to the lipid database (isotopes + adducts + confidence). _(needs: feature_set; params: mode, match_ppm, image_ppm, database, species, derivatization, reducing_end, norm)_
+- `glycan_profile` — Match the feature set to N-glycan compositions and summarise each group's glycan processing state: class fractions, trait indices and enzyme-flux ratios. _(needs: groups, feature_set; params: stat, pseudocount, mode, id_ppm, species, derivatization, reducing_end, tol_ppm, norm)_
+- `glycan_comparison` — Compare every glycan readout (class fractions, trait indices, enzyme-flux ratios) between two groups with the same exact AUC + test as the Region comparison. _(needs: ab, feature_set; params: method, pseudocount, mode, id_ppm, species, derivatization, reducing_end, tol_ppm, norm)_
 
 **Cohort**
 - `cohort_group_comparison` — Compare two subject groups across the whole cohort: each sample is one replicate, so the per-ion test (fold-change + q) is across subjects — the statistically defensible answer that the single-slide Region comparison only approximates per-pixel. _(needs: —; params: —)_
@@ -124,6 +130,11 @@ s.run_analysis("roi_comparison", method="mwu")   # A/B = first two tagged groups
 4. Guard group/region steps: check `group_names()` / `region_names()` first and `log()` a clear message if the slide isn't set up for them.
 5. Keep it deterministic and reasonably small; this is interactive, not a batch job.
 6. Errors are reported with your line numbers — read the traceback and fix in place.
+
+## Chat, Reviewer and MCP tools
+- `smile-msi chat` opens a browser chat in which a model runs these same functions for you. Its `run_script` tool takes a script in the format of this guide. See USER_GUIDE.md, sections 14 and 15.
+- The **Review** button in the chat checks a finished analysis for common mistakes. See USER_GUIDE.md, section 15.
+- `python -m smile_msi.mcpserver` gives external MCP clients the same engine. The `scripting_guide` tool returns this guide, and `run_script` runs a script. See USER_GUIDE.md, section 16.
 
 ## Example
 ```python

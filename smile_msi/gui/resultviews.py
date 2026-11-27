@@ -2,7 +2,7 @@
 
 Every registry analysis produces one raw result; :func:`render_result` turns it into a
 QWidget keyed by the step's ``result_kind`` (features|segmentation|stats|table|components|
-classifier|embedding). Two concrete views cover the field:
+classifier|embedding|lipizones). Two concrete views cover the field:
 
 * :class:`TableResultView` — a sortable table over a DataFrame with CSV export; clicking a
   row that carries an m/z sets the window's active ion (so a stats/marker table drives the
@@ -49,6 +49,27 @@ def _mz_column(headers):
         if h.startswith("mz") or "m/z" in h:
             return i
     return None
+
+
+def _is_p_column(name):
+    low = name.strip().lower()
+    return low in ("p", "q") or any(k in low for k in ("p_value", "q_value", "pval", "qval",
+                                                       "padj", "fdr"))
+
+
+def format_cell(header, val):
+    if isinstance(val, (bool, np.bool_, int, np.integer)) or not isinstance(
+            val, (float, np.floating)):
+        return str(val)
+    v = float(val)
+    if not np.isfinite(v):
+        return str(val)
+    low = str(header).strip().lower()
+    if "mz" in low or "m/z" in low:
+        return f"{v:.4f}"
+    if _is_p_column(low):
+        return f"{v:.2e}" if abs(v) < 0.001 else f"{v:.3g}"
+    return f"{v:.4g}"
 
 
 class VolcanoView(QtWidgets.QWidget):
@@ -184,11 +205,20 @@ class TableResultView(QtWidgets.QWidget):
         v.addWidget(bar)
 
         self.table = QtWidgets.QTableWidget()
-        self.table.setSortingEnabled(True)
         self.table.setSelectionBehavior(QtWidgets.QTableWidget.SelectRows)
         self.table.setEditTriggers(QtWidgets.QTableWidget.NoEditTriggers)
         rows = [[("" if val is None else val) for val in row] for row in df.itertuples(index=False)]
-        common.fill_table(self.table, headers, rows)
+        shown = [[format_cell(h, val) for h, val in zip(headers, row)] for row in rows]
+        common.fill_table(self.table, headers, shown)
+        for r, row in enumerate(rows):
+            for c, val in enumerate(row):
+                item = self.table.item(r, c)
+                if item is None or isinstance(val, (bool, np.bool_)):
+                    continue
+                if isinstance(val, (int, float, np.integer, np.floating)):
+                    item.setData(common.SORT_ROLE, float(val))
+                    item.setData(common.FULL_TEXT_ROLE, str(val))
+        self.table.setSortingEnabled(True)
         if self._mz_col is not None:
             self.table.cellClicked.connect(self._on_cell)
         v.addWidget(self.table, 1)
@@ -200,7 +230,8 @@ class TableResultView(QtWidgets.QWidget):
         if item is None:
             return
         try:
-            self.win.set_active_mz(float(item.text()))
+            raw = item.data(common.SORT_ROLE)
+            self.win.set_active_mz(float(item.text() if raw is None else raw))
         except (TypeError, ValueError):
             pass
 
@@ -637,6 +668,18 @@ def _matrix_factory(win, sd, result):
     return split
 
 
+def _lipizone_factory(win, sd, result):
+    """The lipizone tree as the atlas-style dot map + embedding + tree (lazy import keeps the
+    viewer out of the startup path). Accepts the live result or its stored payload."""
+    try:
+        from .lipizoneview import LipizoneView
+        view = LipizoneView(win, result)
+    except Exception:                                       # noqa: BLE001 — never break rendering
+        traceback.print_exc()
+        return None
+    return view if view.has_content() else None
+
+
 RENDERERS = {
     "features": _ion_factory,
     "components": _ion_factory,
@@ -648,6 +691,7 @@ RENDERERS = {
     "table": _table_factory,
     "classifier": _table_factory,
     "embedding": _embedding_factory,
+    "lipizones": _lipizone_factory,         # pixels as dots coloured by lipizone + tree
 }
 
 

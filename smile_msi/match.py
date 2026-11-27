@@ -27,6 +27,21 @@ from dataclasses import dataclass
 from .lipiddb import Lipid, build_database
 from .masses import NEG_ADDUCTS, POS_ADDUCTS, ion_mz, adduct_charge, ppm_error
 
+# Released N-glycan classes (glycan.py). Native glycans fly as [M+Na]+ / [M+K]+ in positive
+# mode and, when acidic (sialic acid, sulfate, GlcA), as [M-H]- / [M-2H]2- in negative mode;
+# the multiply-charged forms are gated per record by ``Lipid.charge_sites`` (see __init__),
+# not per class, because only the composition knows how many acidic residues it carries.
+_GLYCAN_CLASSES = ("Paucimannose", "Oligomannose", "Hybrid", "Complex")
+
+
+def _bare_class(lipid_class: str) -> str:
+    """A glycan class label with any ``class_prefix`` (e.g. ``"N-glycan Complex"``) reduced to
+    the bare class name so the adduct tables match; other labels are returned unchanged."""
+    for c in _GLYCAN_CLASSES:
+        if lipid_class == c or lipid_class.endswith(" " + c):
+            return c
+    return lipid_class
+
 # Sum-composition token in a lipid name, e.g. "PE 34:1", "Sulfatide 42:2;O3" -> (34, 1).
 _CD_RE = re.compile(r"(\d+):(\d+)")
 
@@ -72,6 +87,41 @@ _ADDUCT_CLASS_WHITELIST = {
     "[M+CH3COO]-":  {"PC", "SM", "PC-O", "LPC", "HexCer", "Cer"},
 }
 
+# Adducts a class does NOT form, keyed by class (the complement of the whitelist above, for
+# classes whose exclusions are the exception rather than the rule).
+#   * Released N-glycans have no amine to protonate and no neutral-lipid ammonium chemistry:
+#     [M+NH4]+ is not observed for them in MALDI, so enumerating it only manufactures
+#     near-isobaric false hits against the sulfated / glucuronylated composition space.
+#   * Quaternary-ammonium choline lipids (PC, PC-O, LPC, SM) carry a fixed +1 headgroup
+#     charge balanced by the phosphate anion and have no deprotonatable acidic proton:
+#     [M-H]- does not form in negative mode (they ionize as [M-CH3]-, [M+Cl]-, [M+HCOO]-,
+#     or [M+CH3COO]-; Murphy 2015; Garate et al. 2020).
+_QUATERNARY_CHOLINE_CLASSES = frozenset({"PC", "PC-O", "LPC", "SM"})
+_CLASS_ADDUCT_BLOCKLIST = {
+    **{cls: {"[M+NH4]+"} for cls in _GLYCAN_CLASSES},
+    **{cls: {"[M-H]-"} for cls in _QUATERNARY_CHOLINE_CLASSES},
+}
+
+
+def adduct_allowed_for_class(adduct: str, lipid_class: str | None, mode: str,
+                             charge_sites: int = 1) -> bool:
+    """Whether ``adduct`` is chemically permitted for ``lipid_class`` in ``mode``."""
+    if not lipid_class:
+        return True
+    neg = mode == "negative"
+    if neg and lipid_class in _POSITIVE_ONLY_CLASSES:
+        return False
+    z = adduct_charge(adduct)
+    if z > 1 and lipid_class not in _MULTICHARGE_ADDUCT_CLASSES.get(adduct, ()) \
+            and not (neg and charge_sites >= z):
+        return False
+    allowed = _ADDUCT_CLASS_WHITELIST.get(adduct)
+    if allowed is not None and lipid_class not in allowed:
+        return False
+    if adduct in _CLASS_ADDUCT_BLOCKLIST.get(_bare_class(lipid_class), ()):
+        return False
+    return True
+
 # Priors are tie-breakers, not mass evidence: their combined swing is capped at this
 # fraction of the ppm window (PRIOR_WINDOW_FRAC * ppm_tol score units). At the default
 # 10 ppm tolerance the scale is 1.0, so legacy behaviour is preserved; at a tight
@@ -83,7 +133,7 @@ PRIOR_WINDOW_FRAC = 0.1
 _NEG_ADDUCT_PRIOR = {
     "[M-H]-": {"PE", "PS", "PI", "PG", "PA", "Sulfatide", "FA", "OxFA",
                "LPE", "LPS", "LPI", "LPG", "LPA", "PE-O",
-               "GM3", "GM2", "GM1", "GD3", "GD1", "GT1", "ST", "Metab"},
+               "GM3", "GM2", "GM1", "GD3", "GD1", "GT1", "ST", "Metab", *_GLYCAN_CLASSES},
     # gangliosides are typically seen multiply-charged in a <=1000 m/z window
     "[M-2H]2-": {"GM3", "GM2", "GM1", "GD3", "GD1", "GT1"},
     "[M-3H]3-": {"GD3", "GD1", "GT1"},   # di-/tri-sialo carry the extra charge
@@ -102,8 +152,8 @@ _POS_ADDUCT_PRIOR = {
                 "Cer", "HexCer", "CAR", "Metab", "ST"},
     "[M+NH4]+": {"TG", "DG", "MG", "CE", "HexCer", "Cer"},
     "[M+Na]+": {"PC", "PC-O", "SM", "PE", "PG", "PS", "PI", "Cer", "HexCer",
-                "TG", "DG", "MG", "CE", "ST"},
-    "[M+K]+":  {"PC", "SM", "PE", "Cer", "HexCer", "TG", "DG"},
+                "TG", "DG", "MG", "CE", "ST", *_GLYCAN_CLASSES},
+    "[M+K]+":  {"PC", "SM", "PE", "Cer", "HexCer", "TG", "DG", *_GLYCAN_CLASSES},
 }
 
 
@@ -135,12 +185,17 @@ class Annotator:
             if neg and lip.lipid_class in _POSITIVE_ONLY_CLASSES:
                 continue                                  # neutral lipids: positive mode only
             for add in self.adducts:
-                if adduct_charge(add) > 1 and lip.lipid_class not in \
-                        _MULTICHARGE_ADDUCT_CLASSES.get(add, ()):
+                z = adduct_charge(add)
+                if z > 1 and lip.lipid_class not in _MULTICHARGE_ADDUCT_CLASSES.get(add, ()) \
+                        and not (neg and getattr(lip, "charge_sites", 1) >= z):
+                    # a record's own acidic-site count only unlocks the *negative* multiply-
+                    # charged forms (deprotonation per acid); [M+2H]2+ stays class-gated
                     continue
                 allowed = _ADDUCT_CLASS_WHITELIST.get(add)
                 if allowed is not None and lip.lipid_class not in allowed:
                     continue                                  # adduct chemically impossible for this class
+                if add in _CLASS_ADDUCT_BLOCKLIST.get(_bare_class(lip.lipid_class), ()):
+                    continue
                 self._index.append((ion_mz(lip.neutral_mass, add), add, lip))
         self._index.sort(key=lambda t: t[0])
         self._mzs = [t[0] for t in self._index]
@@ -175,7 +230,7 @@ class Annotator:
 
     def _adduct_prior(self, lipid_class, adduct):
         table = _NEG_ADDUCT_PRIOR if self.mode == "negative" else _POS_ADDUCT_PRIOR
-        return 0.15 if lipid_class in table.get(adduct, ()) else 0.0
+        return 0.15 if _bare_class(lipid_class) in table.get(adduct, ()) else 0.0
 
     def annotate_mz(self, mz: float) -> list[Candidate]:
         """All candidates for one observed m/z, best first."""

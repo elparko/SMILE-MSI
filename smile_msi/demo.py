@@ -46,9 +46,52 @@ def _demo_peaks():
     return out
 
 
+def _glycan_demo_peaks():
+    """[(mz, region_weights, name)] for a released-N-glycan positive-mode section, [M+Na]+.
+
+    The three regions carry the two stories the glycan module is built to separate:
+    the rim ("white matter") is well processed — complex, core-fucosylated, sialylated;
+    the core has *incomplete Golgi processing* — Man5–Man9 accumulate and MGAT1 flux falls;
+    the lesion has *altered terminal decoration* — HNK-1 (SO3-GlcA) and sialylation up while
+    the oligomannose/complex balance matches the rim.
+    """
+    from .glycan import composition
+    spec = [
+        # composition,                             (WM,  GM,  lesion)
+        (dict(Hex=5, HexNAc=2),                    (0.3, 1.0, 0.3)),   # Man5
+        (dict(Hex=6, HexNAc=2),                    (0.2, 0.8, 0.2)),   # Man6
+        (dict(Hex=7, HexNAc=2),                    (0.2, 0.8, 0.2)),   # Man7
+        (dict(Hex=8, HexNAc=2),                    (0.15, 0.9, 0.15)), # Man8
+        (dict(Hex=9, HexNAc=2),                    (0.1, 1.0, 0.1)),   # Man9 (untrimmed)
+        (dict(Hex=3, HexNAc=2, dHex=1),            (0.4, 0.4, 0.4)),   # paucimannose, everywhere
+        (dict(Hex=5, HexNAc=3),                    (0.3, 0.15, 0.3)),  # hybrid (MGAT1 product)
+        (dict(Hex=3, HexNAc=4),                    (0.5, 0.15, 0.5)),  # A2G0
+        (dict(Hex=5, HexNAc=4),                    (0.9, 0.2, 0.8)),   # A2G2
+        (dict(Hex=5, HexNAc=4, dHex=1),            (1.0, 0.2, 0.9)),   # FA2G2 (core fucose)
+        (dict(Hex=5, HexNAc=4, dHex=1, NeuAc=1),   (0.6, 0.1, 0.9)),   # FA2G2S1
+        (dict(Hex=5, HexNAc=4, dHex=1, NeuAc=2),   (0.4, 0.05, 0.8)),  # FA2G2S2
+        (dict(Hex=5, HexNAc=4, dHex=1, HexA=1),    (0.15, 0.05, 0.6)), # GlcA-LacNAc (B3GAT)
+        (dict(Hex=5, HexNAc=4, dHex=1, HexA=1, Sulf=1), (0.1, 0.05, 1.0)),  # HNK-1 candidate
+        (dict(Hex=6, HexNAc=5, dHex=1, NeuAc=1),   (0.3, 0.05, 0.3)),  # tri-antennary
+    ]
+    out = []
+    for counts, weights in spec:
+        c = composition(**counts)
+        # 4-tuple: the true carbon count drives the isotope envelope (a glycan has ~half the
+        # carbons per Da of a lipid, so the lipid CH2 heuristic would overshoot M+1)
+        out.append((ion_mz(c.mass(), "[M+Na]+"), np.array(weights), c.label, c.formula()["C"]))
+    return out
+
+
 def make_synthetic(width: int = 44, height: int = 36, resolution: float = 20000.0,
-                   mz_step: float = 0.01, noise: float = 0.02, seed: int = 0) -> MSIDataset:
-    """Generate a synthetic negative-mode section as a continuous-mode MSIDataset.
+                   mz_step: float | None = None, noise: float = 0.02, seed: int = 0,
+                   kind: str = "lipid") -> MSIDataset:
+    """Generate a synthetic section as a continuous-mode MSIDataset.
+
+    ``kind="lipid"`` (default) is the negative-mode lipid section described below;
+    ``kind="glycan"`` is a positive-mode released-N-glycan section ([M+Na]+, see
+    :func:`_glycan_demo_peaks`) on the same three-region tissue, for exercising the
+    glycan annotation, trait and flux analyses without real data.
 
     Profile spectra share one m/z axis (the imzML "continuous" case). Each peak is
     a Gaussian at instrument resolution ``resolution``; per-pixel intensity follows
@@ -59,11 +102,18 @@ def make_synthetic(width: int = 44, height: int = 36, resolution: float = 20000.
     gray-matter core, focal lesion) clearly resolved while holding the in-RAM cube to
     ~half of the old 60×48 — the per-pixel profile axis is ~63k bins, so every extra
     pixel costs ~250 KB and the GUI test suite builds the demo in dozens of windows.
-    The mz_step stays at 0.01: the lowest-mass peak's FWHM is ~0.014 Da, so a coarser
-    grid would under-sample it. Engine tests that need a specific size pass it explicitly.
+    The mz_step stays at 0.01 for the lipid section: the lowest-mass peak's FWHM is ~0.014 Da,
+    so a coarser grid would under-sample it (the glycan section uses 0.02, see below). Engine tests that need a specific size pass it explicitly.
     """
     rng = np.random.default_rng(seed)
-    peaks = _demo_peaks()
+    if kind not in ("lipid", "glycan"):
+        raise ValueError(f"kind must be 'lipid' or 'glycan', got {kind!r}")
+    peaks = _demo_peaks() if kind == "lipid" else _glycan_demo_peaks()
+    polarity = "negative" if kind == "lipid" else "positive"
+    if mz_step is None:
+        # glycan peaks sit at m/z 1250-2700 where the FWHM at R=20k is >= 0.06 Da, so a
+        # 0.02 grid still samples every peak 3x while keeping the axis ~70k bins
+        mz_step = 0.01 if kind == "lipid" else 0.02
     centers = np.array([p[0] for p in peaks])
 
     # Shared profile m/z axis spanning the peaks with margin.
@@ -100,10 +150,12 @@ def make_synthetic(width: int = 44, height: int = 36, resolution: float = 20000.
                 continue
             wts = np.array([w_wm[r, c], w_gm[r, c], w_les[r, c]])
             spec = np.zeros_like(axis)
-            for k, (_mz, region_w, _name) in enumerate(peaks):
+            for k, pk in enumerate(peaks):
+                region_w = pk[1]
                 amp = float(region_w @ wts) * (1.0 + noise * rng.standard_normal())
                 amp = max(amp, 0.0)
-                n_c = max(1, int(round(centers[k] / 14.0)))        # ~CH2 per 14 Da
+                # carbons: the demo record's own count when it carries one, else ~CH2 per 14 Da
+                n_c = int(pk[3]) if len(pk) > 3 else max(1, int(round(centers[k] / 14.0)))
                 m1 = 0.011 * n_c                                   # M+1 / M0
                 for iso, rel in ((0, 1.0), (1, m1), (2, 0.5 * m1 * m1)):
                     mu = centers[k] + iso * 1.0033548
@@ -116,8 +168,9 @@ def make_synthetic(width: int = 44, height: int = 36, resolution: float = 20000.
             ints.append(spec.astype(np.float32))
             mzs.append(axis)
 
-    ds = MSIDataset.from_arrays(coords, mzs, ints, polarity="negative",
-                                spec_mode="profile", source="synthetic")
+    ds = MSIDataset.from_arrays(coords, mzs, ints, polarity=polarity,
+                                spec_mode="profile",
+                                source="synthetic" if kind == "lipid" else "synthetic-glycan")
     return ds
 
 

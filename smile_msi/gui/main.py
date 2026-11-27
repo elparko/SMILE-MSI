@@ -202,6 +202,8 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         self.jobs = JobQueue(self)       # serialises heavy analyses (one at a time)
         self._running_job = None         # the Job backing the currently-running worker, if queued
         self._lipid_db = None            # external DB (LIPID MAPS/SwissLipids); None = built-in
+        self._lipid_base_db = None       # the lipid-only records under a layered glycan space
+        self._glycan_cfg = None          # active N-glycan database setup (Data ▸ N-glycan database…)
         self.ann = Annotator(mode="negative", ppm_tol=5.0)
         self._flist_name = "(picked peaks)"   # which feature list drives the pipelines
         self._feature_consumer_labels = []    # pipeline labels kept in sync with it
@@ -537,6 +539,11 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
                           "should stay constant across samples and slides — the active profile "
                           "pre-fills new samples; deviations are recorded.")
         datam.addAction("Import lipid database…", self._import_lipid_db).setIcon(common.icon("import"))
+        a_gly = datam.addAction("N-glycan database…", self._open_glycan_db_dialog)
+        a_gly.setToolTip("Annotate against the in-silico N-glycan composition space (released "
+                         "glycans, [M+Na]+/[M+K]+ or [M-H]-) — alone or merged with the lipid "
+                         "classes. Compositions only: a match is a monosaccharide count, never a "
+                         "structure.")
         a_cache = datam.addAction("Build fast ion cache", self.build_ion_cache)
         a_cache.setToolTip("One streaming pass → instant ion images for any m/z (best for large files)")
         a_caches = datam.addAction("Manage caches…", self._open_cache_dialog)
@@ -1749,9 +1756,24 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
             note = f"Loaded {len(db)} lipids (built-in replaced)"
         return db, note
 
-    def _set_lipid_db(self, db):
+    def _set_lipid_db(self, db, *, glycans: bool | None = None):
         """Make ``db`` (or ``None`` → built-in) the active annotation database and drop cached
-        feature lists so the next build annotates against it."""
+        feature lists so the next build annotates against it. A lipid-only ``db`` (an import,
+        the setup wizard, the remembered file) is also kept as ``_lipid_base_db`` so the
+        N-glycan space can be layered on it and removed again without re-reading the file."""
+        from .. import glycan as _glycan
+        is_glycan = glycans if glycans is not None else bool(
+            db and any(_glycan.is_glycan_class(getattr(l, "lipid_class", "")) for l in db[:1] + db[-1:]))
+        if not is_glycan:
+            self._lipid_base_db = db
+            if getattr(self, "_glycan_cfg", None) and getattr(self, "_glycan_applying", False) is False:
+                # a new lipid DB while glycans are on: re-layer the glycan space on top of it
+                self._glycan_applying = True
+                try:
+                    self._apply_glycan_db()
+                finally:
+                    self._glycan_applying = False
+                return
         self._lipid_db = db
         self._invalidate_feature_list_cache()
         self.ann = Annotator(mode=self.mode_combo.currentText(), ppm_tol=self.id_ppm, db=db)
@@ -1766,13 +1788,22 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         shown. The load error path stays a quiet status-bar message rather than the standard
         error dialog — this must never interrupt startup with a popup."""
         import os
+        gcfg = prefs.get(self._GLYCAN_DB_PREF) or None
+        if isinstance(gcfg, dict) and gcfg.get("enabled"):
+            # The glycan space is enumerated in-process (~50 ms), so no worker is needed; it
+            # sits on top of whichever lipid DB (built-in or the remembered file) is active.
+            self._glycan_cfg = dict(gcfg)
         cfg = prefs.get(self._LIPID_DB_PREF) or None
         if not isinstance(cfg, dict) or not cfg.get("path"):
+            if getattr(self, "_glycan_cfg", None):
+                self._apply_glycan_db(note="N-glycan database restored from your saved setup.")
             return
         if not os.path.exists(cfg["path"]):
             self.statusBar().showMessage(
                 f"Set-up lipid database not found ({os.path.basename(cfg['path'])}) — re-run "
                 "File ▸ Setup wizard to point at it.")
+            if getattr(self, "_glycan_cfg", None):
+                self._apply_glycan_db(note="N-glycan database restored from your saved setup.")
             return
         path, mode = cfg["path"], cfg.get("mode", "merge")
         categories, min_mass, max_mass = cfg.get("categories"), cfg.get("min_mass"), cfg.get("max_mass")
@@ -1790,16 +1821,125 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
                 self._set_lipid_db(db)
                 note = f"{note} (from your saved setup)."
             self.statusBar().showMessage(note)
+            if getattr(self, "_glycan_cfg", None):
+                self._apply_glycan_db(note="N-glycan database restored from your saved setup.")
 
         self._run(load, on_done=done, busy="Loading your saved lipid database…",
                   title="Loading lipid database…")
+
+    # ----- N-glycan composition database ------------------------------------ #
+    _GLYCAN_DB_PREF = "glycan_db"     # remembered glycan setup {enabled, species, ...}
+
+    def _glycan_base_db(self):
+        """The lipid records the glycan space is layered on: the remembered/imported external
+        DB when one is active, else the built-in in-silico lipids."""
+        from .. import lipiddb
+        base = getattr(self, "_lipid_base_db", None)
+        return list(base) if base is not None else lipiddb.build_database()
+
+    def _apply_glycan_db(self, cfg=None, *, note=None):
+        """Make the N-glycan composition space (``cfg``: species / derivatization /
+        reducing_end / with_lipids) the active annotation database — alone or merged onto the
+        lipid records — and remember it. ``cfg=None`` re-applies :attr:`_glycan_cfg`."""
+        from .. import glycan
+        cfg = dict(cfg if cfg is not None else (getattr(self, "_glycan_cfg", None) or {}))
+        cfg.setdefault("enabled", True)
+        cfg.setdefault("species", "human")
+        cfg.setdefault("derivatization", "native")
+        cfg.setdefault("reducing_end", "free")
+        cfg.setdefault("with_lipids", False)
+        gly = glycan.build_glycan_database(species=cfg["species"],
+                                           derivatization=cfg["derivatization"],
+                                           reducing_end=cfg["reducing_end"])
+        db = (self._glycan_base_db() + gly) if cfg["with_lipids"] else gly
+        self._glycan_cfg = cfg
+        # keep the lipid-only records aside so toggling glycans off restores them exactly
+        self._set_lipid_db(db)
+        prefs.set(self._GLYCAN_DB_PREF, cfg)
+        n_l = len(db) - len(gly)
+        msg = note or (f"Annotating against {len(gly)} N-glycan compositions ({cfg['species']}, "
+                       f"{cfg['derivatization']}" + (f") + {n_l} lipids" if n_l else ")") +
+                       " — rebuild the feature list to apply.")
+        self.statusBar().showMessage(msg)
+
+    def _clear_glycan_db(self):
+        """Back to lipid-only annotation (the remembered external DB if any, else built-in)."""
+        self._glycan_cfg = None
+        prefs.set(self._GLYCAN_DB_PREF, None)
+        self._set_lipid_db(getattr(self, "_lipid_base_db", None))
+        self.statusBar().showMessage("Reverted to lipid annotation — rebuild the feature list to apply.")
+
+    def _open_glycan_db_dialog(self, *_a):
+        """Data ▸ N-glycan database…: choose species / sialic-acid chemistry / reducing end and
+        whether to keep the lipid classes alongside, then apply or revert."""
+        from .. import glycan
+        from .common import NoScrollComboBox
+        cfg = getattr(self, "_glycan_cfg", None) or {}
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("N-glycan database")
+        form = QtWidgets.QFormLayout(dlg)
+        intro = QtWidgets.QLabel(
+            "Match the feature set to the in-silico <b>N-glycan composition</b> space "
+            "(released glycans: [M+Na]<sup>+</sup>/[M+K]<sup>+</sup> in positive mode; acidic "
+            "ones as [M−H]<sup>−</sup>/[M−2H]<sup>2−</sup> in negative mode).<br>"
+            "A match is a monosaccharide <i>count</i>, never a structure — the class label "
+            "(oligomannose / paucimannose / hybrid / complex) is the most likely one and its "
+            "alternatives are recorded. Analyze ▸ <b>Glycans</b> then reads out class fractions, "
+            "trait indices and enzyme-flux ratios along the biosynthetic pathway.")
+        intro.setWordWrap(True)
+        form.addRow(intro)
+        species = NoScrollComboBox()
+        species.addItems(["human", "mouse", "rat", "pig", "rabbit", "bovine"])
+        species.setCurrentText(str(cfg.get("species", "human")))
+        species.setToolTip("Non-primate mammals add NeuGc and α-Gal-capped compositions "
+                           "(roughly doubles the search space).")
+        form.addRow("Species", species)
+        deriv = NoScrollComboBox()
+        deriv.addItems(list(glycan.DERIVATIZATIONS))
+        deriv.setCurrentText(str(cfg.get("derivatization", "native")))
+        deriv.setToolTip("On-tissue sialic-acid stabilisation chemistry applied before imaging.")
+        form.addRow("Sialic-acid chemistry", deriv)
+        red = NoScrollComboBox()
+        red.addItems(list(glycan.REDUCING_ENDS))
+        red.setCurrentText(str(cfg.get("reducing_end", "free")))
+        form.addRow("Reducing end", red)
+        keep = QtWidgets.QCheckBox("Keep the lipid classes alongside (merged database)")
+        keep.setChecked(bool(cfg.get("with_lipids", False)))
+        form.addRow(keep)
+        state = QtWidgets.QLabel("Active: N-glycan compositions" + (" + lipids" if cfg.get("with_lipids") else "")
+                                 if cfg.get("enabled") else "Active: lipid database")
+        form.addRow(state)
+        btns = QtWidgets.QDialogButtonBox()
+        b_apply = btns.addButton("Use N-glycans", QtWidgets.QDialogButtonBox.AcceptRole)
+        b_off = btns.addButton("Back to lipids", QtWidgets.QDialogButtonBox.ResetRole)
+        btns.addButton(QtWidgets.QDialogButtonBox.Close)
+        b_apply.setObjectName("glycan_apply")
+        b_off.setObjectName("glycan_off")
+        b_off.setEnabled(bool(cfg.get("enabled")))
+        form.addRow(btns)
+
+        def apply():
+            self._apply_glycan_db({"enabled": True, "species": species.currentText(),
+                                   "derivatization": deriv.currentText(),
+                                   "reducing_end": red.currentText(),
+                                   "with_lipids": keep.isChecked()})
+            dlg.accept()
+
+        def off():
+            self._clear_glycan_db()
+            dlg.reject()
+
+        b_apply.clicked.connect(apply)
+        b_off.clicked.connect(off)
+        btns.rejected.connect(dlg.reject)
+        dlg.exec()
 
     def _import_lipid_db(self, *_a, mode=None):
         """Load an external lipid/metabolite database (LIPID MAPS ``.sdf`` / SwissLipids / custom
         CSV) for annotation. ``mode='merge'`` adds it onto the built-in in-silico DB (keeping the
         tissue priors + curated metabolites); ``mode='replace'`` uses only the imported DB;
         ``None`` prompts. Re-pick or rebuild the feature list to apply. Import again to revert."""
-        if getattr(self, "_lipid_db", None):           # already using an imported DB → toggle back
+        if getattr(self, "_lipid_base_db", None):      # already using an imported DB → toggle back
             self._set_lipid_db(None)
             prefs.set(self._LIPID_DB_PREF, None)       # and stop restoring it next launch
             self.statusBar().showMessage("Reverted to the built-in in-silico database.")
@@ -2826,6 +2966,7 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
             # explicit flush the frameless card can appear blank or arrive a beat
             # late (it only repaints once the event loop next idles).
             QtWidgets.QApplication.processEvents()
+        shown = {busy}
         t0 = time.perf_counter()
         self._perf(f"START  {busy}")
         wk = Worker(fn, *args, want_progress=want_progress, want_stage=want_stage,
@@ -2842,7 +2983,8 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
             if modal:
                 wk.signals.stage.connect(lambda name, _d=dlg: _d.set_stage(name))
             else:
-                wk.signals.stage.connect(lambda name: self.statusBar().showMessage(name))
+                wk.signals.stage.connect(
+                    lambda name: (shown.add(name), self.statusBar().showMessage(name)))
             wk.signals.stage.connect(lambda name, _b=busy: self._perf(f"STAGE  {_b} :: {name}"))
         wk.signals.error.connect(self._on_error)
         wk.signals.cancelled.connect(self._on_cancelled)
@@ -2856,8 +2998,7 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         wk.signals.error.connect(lambda *_: self._perf(f"ERROR  {busy}  ({time.perf_counter()-t0:.2f}s)"))
 
         def done(result):
-            self.progress.setValue(100)
-            self.b_cancel.setEnabled(False)
+            self._clear_busy(shown)
             self._close_load_dialog()
             if on_done:
                 # on_done runs on the GUI thread; a bug in it would otherwise be an
@@ -2885,6 +3026,12 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
             wk.signals.error.connect(
                 lambda msg, _j=_job: self.jobs.on_terminal(_j, JobStatus.FAILED, str(msg).split("\n", 1)[0]))
         self.pool.start(wk)
+
+    def _clear_busy(self, shown=()):
+        self.progress.setValue(0)
+        self.b_cancel.setEnabled(False)
+        if self.statusBar().currentMessage() in shown:
+            self.statusBar().clearMessage()
 
     def _close_load_dialog(self):
         """Tear down the modal load window (if any). Called from every terminal
@@ -2997,6 +3144,7 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
     def _on_error(self, msg, details=None):
         self._close_load_dialog()
         self.statusBar().showMessage("Error.")
+        self.progress.setValue(0)
         self.b_cancel.setEnabled(False)
         # Workers emit "<message>\n\n<traceback>"; show the sentence and tuck the stack
         # behind "Show details" so a non-developer (a PI clicking around) sees a readable

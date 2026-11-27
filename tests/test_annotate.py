@@ -58,7 +58,8 @@ def ps_runner_up():
 FEATURE_COLS = [
     "mz", "mz_calibrated", "intensity", "snr", "lipid", "class", "adduct", "ppm", "n_candidates",
     "alternatives", "isotope_m1", "isotope_spectral", "isotope_spatial", "isotope_ok",
-    "adducts_seen", "n_adducts", "isotopologue", "spatial_morans_i", "confidence",
+    "adducts_seen", "n_adducts", "companions", "companion_r", "n_companions",
+    "in_source_fragment_of", "isotopologue", "spatial_morans_i", "confidence",
     "confidence_score", "confidence_why", "msi_level", "pubmed_url", "europepmc_url",
     "scholar_url",
 ]
@@ -198,9 +199,27 @@ def _shifted_peaks(off_ppm, n=40):
     from smile_msi.masses import ion_mz
     db = build_database()
     trues = sorted({round(ion_mz(l.neutral_mass, "[M-H]-"), 5) for l in db
-                    if l.lipid_class in ("PE", "PC", "PS", "PI", "FA", "Sulfatide")})[::7][:n]
+                    if l.lipid_class in ("PE", "PS", "PI", "FA", "Sulfatide")})[::7][:n]
     obs = [t * (1 + off_ppm * 1e-6) for t in trues]
     return obs, trues
+
+
+def test_positive_alkali_chimera_flags_sodiated_pc_isobar():
+    """On 1D MALDI-TOF without ion mobility, [PC 36:4 + H]+ (782.5694) and [PC 34:1 + Na]+
+    (782.5670) sit 2.4 mDa (3.1 ppm) apart — physically coalesced into one peak. The
+    annotator must flag the unresolved alkali/H+ chimera and cap msi_level at 3."""
+    pc364 = Lipid("PC 36:4", "PC", 781.5622, 0.8,
+                  formula={"C": 44, "H": 80, "N": 1, "O": 8, "P": 1})
+    pc341 = Lipid("PC 34:1", "PC", 759.5778, 0.9,
+                  formula={"C": 42, "H": 82, "N": 1, "O": 8, "P": 1})
+    df = annotate.build_feature_list(None, [{"mz": 782.5695, "intensity": 1e6, "snr": 200.0}],
+                                     mode="positive", match_ppm=5.0, db=[pc364, pc341],
+                                     recalibrate=False)
+    r = df.iloc[0]
+    assert "unresolved alkali/H+ chimera" in r["confidence_why"]
+    assert "PC 34:1 [M+Na]+" in r["confidence_why"]
+    assert r["msi_level"] == 3
+    assert r["confidence"] != "High"
 
 
 def test_estimate_mass_offset_recovers_injected_shift():
@@ -462,7 +481,7 @@ def test_rerank_by_msm_promotes_better_image_fit():
     fA = {"C": 40, "H": 70, "O": 4}        # predicted M+1 ~0.44 (40 carbons)
     fB = {"C": 20, "H": 70, "O": 19}       # predicted M+1 ~0.22 (20 carbons)
     N = formula_mass(fA)
-    A = Lipid("A highprior", "PC", N, 0.9, formula=fA)
+    A = Lipid("A highprior", "PS", N, 0.9, formula=fA)
     B = Lipid("B lowprior", "PE", N, 0.3, formula=fB)
     obs = ion_mz(N, "[M-H]-")
 

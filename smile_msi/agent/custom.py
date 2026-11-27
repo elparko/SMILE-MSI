@@ -444,7 +444,14 @@ class Toolbox:
         from .tools import share_roots
 
         path = os.path.realpath(os.path.expanduser(str(path)))
-        inside = any(os.path.commonpath([path, root]) == root for root in share_roots())
+
+        def within(root: str) -> bool:
+            try:
+                return os.path.commonpath([path, root]) == root
+            except ValueError:
+                return False
+
+        inside = any(within(root) for root in share_roots())
         if not inside:                       # same answer whether or not the file exists
             raise PermissionError("only PNG/JPG/CSV files under the SMILE MSI data folder "
                                   "can be shown")

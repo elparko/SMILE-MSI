@@ -29,6 +29,48 @@ from .common import (PALETTE, MUTED_QSS, CheckList, ControlBar, add_copy_actions
                      NoScrollSlider)
 
 
+def _load_cohort_slides(refs, active_src, progress=None, total=None):
+    """Load the imzML slides behind cohort ``refs`` (worker-thread safe: no Qt) →
+    ``[(name, ds, mask, is_active)]``. A region sample becomes its slide plus that region's
+    pixel mask; one slide load is shared by all its region samples. Samples whose file is
+    missing, or whose region can't be read, are skipped."""
+    from ..msi import MSIDataset           # lazy: keep heavy imports off GUI startup
+    cache: dict[str, object] = {}
+    loaded = []
+    total = total if total is not None else len(refs) + 1
+    for si, r in enumerate(refs):
+        if progress is not None:
+            progress(si, total)
+        src = getattr(r, "source", "") or ""
+        if not src.lower().endswith(".imzml") or not os.path.exists(src):
+            continue
+        if src not in cache:
+            ds = MSIDataset.from_imzml(src, lazy=True)
+            ds.to_ram()
+            ds.prime()
+            cache[src] = ds
+        ds = cache[src]
+        mask = None
+        if getattr(r, "region", ""):
+            try:
+                data = session.load_session(r.session_path)
+            except (OSError, ValueError):
+                continue
+            idx = None
+            for rg in (data.get("named_regions") or []):
+                if rg.get("name") == r.region:
+                    idx = np.asarray(rg.get("mask") or [], dtype=int)
+                    break
+            if idx is None or idx.size == 0:
+                continue
+            mask = np.zeros(ds.n_pixels, dtype=bool)
+            idx = idx[(idx >= 0) & (idx < ds.n_pixels)]
+            mask[idx] = True
+        is_active = (bool(active_src) and os.path.abspath(src) == active_src and mask is None)
+        loaded.append((r.name, ds, mask, is_active))
+    return loaded
+
+
 class CohortSegMixin:
     # ===================================================================== #
     # Tab construction
@@ -78,11 +120,33 @@ class CohortSegMixin:
         b_run.setObjectName("primaryAction")              # the tab's single run action
         b_run.setIcon(icon("run"))
         b_run.clicked.connect(self._jseg_run)
+        b_lz = QtWidgets.QPushButton("Joint lipizones")
+        b_lz.setIcon(icon("run"))
+        b_lz.setToolTip("Build one lipizone tree (hierarchical lipid territories) over the ticked "
+                        "samples, using the samples as held-out tissue, and open it as a tab: a "
+                        "dot map per sample in shared colours plus the composition by sample.")
+        b_lz.clicked.connect(self._jlz_run)
+        self.b_jlz = b_lz
+        self.jlz_method = NoScrollComboBox()
+        self.jlz_method.addItem("EUCLID (atlas)", "euclid")         # default
+        self.jlz_method.addItem("Bisect", "bisect")
+        self.jlz_method.setToolTip(
+            "Joint lipizones method. EUCLID: the mouse-brain atlas' pipeline — Harmony across "
+            "the slides, cuts tested for continuity across slides and transfer to held-out "
+            "slides. Bisect: PCA + 2-means bisection with spatial and held-out gates "
+            "(uses 'Align samples').")
+        self.jlz_learn = NoScrollComboBox()
+        self.jlz_learn.addItem("All ticked samples", "")
+        self.jlz_learn.setToolTip(
+            "EUCLID only: learn the tree on one group (e.g. the controls) and transfer it to "
+            "every ticked sample with the learned classifiers, as the atlas does for "
+            "case/control comparisons.")
         for lab, wdg in (("Features", self.jseg_feat_combo), ("Algorithm", self.jseg_method),
                          ("Distance", self.jseg_metric), ("Match", self.jseg_tol_spin),
-                         ("Min prevalence", self.jseg_prev_spin)):
+                         ("Min prevalence", self.jseg_prev_spin),
+                         ("Lipizones", self.jlz_method), ("Learn on", self.jlz_learn)):
             bar.add_group(lab, wdg)
-        bar.add(self.jseg_align_chk, b_samples, b_run)
+        bar.add(self.jseg_align_chk, b_samples, b_run, b_lz)
         # --- Detail slider: cut the prebuilt joint tree live, all slides together ---
         self.jseg_detail = NoScrollSlider(QtCore.Qt.Horizontal)
         self.jseg_detail.setRange(2, 24)
@@ -194,6 +258,18 @@ class CohortSegMixin:
         entries = [(r.key(), r.name, getattr(r, "group", "") or "")
                    for r in self._jseg_imzml_refs()]
         lw.set_entries(entries, check_new=True)           # a sample joins the run by default
+        combo = getattr(self, "jlz_learn", None)
+        if combo is not None:                             # groups to learn the lipizone tree on
+            keep = combo.currentData() or ""
+            groups = sorted({g for _k, _n, g in entries if g})
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("All ticked samples", "")
+            for g in groups:
+                combo.addItem(f"Group: {g}", g)
+            i = combo.findData(keep)
+            combo.setCurrentIndex(i if i >= 0 else 0)
+            combo.blockSignals(False)
 
     def _jseg_checked_refs(self):
         lw = getattr(self, "jseg_sample_list", None)
@@ -229,41 +305,8 @@ class CohortSegMixin:
         active_src = os.path.abspath(self.ds.source) if (self.ds is not None and self.ds.source) else ""
 
         def work(progress=None):
-            from ..msi import MSIDataset           # lazy: keep heavy imports off GUI startup
-            cache: dict[str, object] = {}           # one slide load shared by its region samples
-            loaded = []                             # (name, ds, mask, is_active)
             total = len(refs) + 1
-            for si, r in enumerate(refs):
-                if progress is not None:
-                    progress(si, total)
-                src = getattr(r, "source", "") or ""
-                if not src.lower().endswith(".imzml") or not os.path.exists(src):
-                    continue
-                if src not in cache:
-                    ds = MSIDataset.from_imzml(src, lazy=True)
-                    ds.to_ram()
-                    ds.prime()
-                    cache[src] = ds
-                ds = cache[src]
-                mask = None
-                if getattr(r, "region", ""):
-                    try:
-                        data = session.load_session(r.session_path)
-                    except (OSError, ValueError):
-                        continue
-                    idx = None
-                    for rg in (data.get("named_regions") or []):
-                        if rg.get("name") == r.region:
-                            idx = np.asarray(rg.get("mask") or [], dtype=int)
-                            break
-                    if idx is None or idx.size == 0:
-                        continue
-                    mask = np.zeros(ds.n_pixels, dtype=bool)
-                    idx = idx[(idx >= 0) & (idx < ds.n_pixels)]
-                    mask[idx] = True
-                is_active = (bool(active_src) and os.path.abspath(src) == active_src
-                             and mask is None)
-                loaded.append((r.name, ds, mask, is_active))
+            loaded = _load_cohort_slides(refs, active_src, progress, total)
             if len(loaded) < 2:
                 return None
             datasets = [t[1] for t in loaded]
@@ -311,6 +354,85 @@ class CohortSegMixin:
         self.statusBar().showMessage(
             f"Joint tree built over {n} slides ({len(self._jseg_targets)} shared features"
             f"{ev_txt}). Drag Detail to re-segment every slide together.")
+
+    # ===================================================================== #
+    # Joint lipizones: one lipizone tree over the ticked samples
+    # ===================================================================== #
+    def _jlz_run(self):
+        """Build one lipizone tree over the ticked samples (the samples are the held-out units)
+        on the same shared feature axis as the joint segmentation, then open it as a tab."""
+        self._jseg_refresh_sample_list()
+        refs = self._jseg_checked_refs()
+        if len(refs) < 2:
+            self.statusBar().showMessage(
+                "Tick at least two imzML-backed cohort samples for joint lipizones "
+                "— add them in the Samples panel.")
+            self._reveal_samples_panel()
+            return
+        tol = float(self.jseg_tol_spin.value())
+        targets = self._cohort_feature_targets(
+            self.jseg_feat_combo, refs, tol_ppm=tol,
+            min_prevalence=float(self.jseg_prev_spin.value()), value="rel_intensity")
+        if len(targets) < 2:
+            self.statusBar().showMessage("Need ≥2 shared features — lower min-prevalence, widen "
+                                         "Match, or find peaks for the active feature set.")
+            return
+        align = self.jseg_align_chk.isChecked()
+        ext_ppm, norm = self.ppm, self.norm
+        active_src = os.path.abspath(self.ds.source) if (self.ds is not None and self.ds.source) else ""
+        groups = {r.name: (getattr(r, "group", "") or "") for r in refs}
+        method = (self.jlz_method.currentData() if hasattr(self, "jlz_method") else None) or "euclid"
+        learn_group = (self.jlz_learn.currentData() if hasattr(self, "jlz_learn") else "") or ""
+        if method == "euclid" and learn_group and not any(g == learn_group for g in groups.values()):
+            learn_group = ""
+
+        def work(progress=None):
+            from .. import lipizones
+            total = len(refs) + 1
+            loaded = _load_cohort_slides(refs, active_src, progress, 2 * total)
+            if len(loaded) < 2:
+                return None
+
+            def tick(done, whole):
+                if progress is not None:
+                    progress(total + int(total * done / max(1, whole)), 2 * total)
+            names = [t[0] for t in loaded]
+            learn_on = None
+            if method == "euclid" and learn_group:
+                learn_on = [nm for nm in names if groups.get(nm, "") == learn_group] or None
+            results = lipizones.lipizones_joint(
+                [t[1] for t in loaded], targets, names=names,
+                masks=[t[2] for t in loaded], tol_ppm=ext_ppm, norm=norm, method=method,
+                standardize_per_sample=align, random_state=profiles.active_seed(),
+                learn_on=learn_on, release_cubes=True, progress=tick)
+            return {"results": results, "groups": groups, "n_features": len(targets)}
+
+        self._run(work, want_progress=True,
+                  busy=f"Joint lipizones over {len(refs)} slides…",
+                  on_done=self._jlz_on_built)
+
+    def _jlz_on_built(self, result):
+        if not result or not result.get("results"):
+            self.statusBar().showMessage("Joint lipizones need ≥2 loadable imzML slides with "
+                                         "signal on the shared feature axis.")
+            return
+        from .jointlipizones import JointLipizoneView
+
+        view = JointLipizoneView(self, result["results"], groups=result.get("groups"))
+        self.open_analysis(view)
+        idx = self.tabs.indexOf(view)
+        if idx >= 0:
+            self.tabs.setTabText(idx, "Joint lipizones")
+        try:
+            self.raise_()
+            self.activateWindow()
+        except Exception:                                   # noqa: BLE001 — cosmetic
+            pass
+        ref = result["results"][0]
+        self.statusBar().showMessage(
+            f"Joint lipizones: {ref.n_leaves} lipizones over {len(result['results'])} slides "
+            f"({result.get('n_features', 0)} shared features).")
+        self._jlz_view = view
 
     # ===================================================================== #
     # Detail slider → cut + render

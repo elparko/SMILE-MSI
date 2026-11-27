@@ -21,7 +21,7 @@ import urllib.parse
 import numpy as np
 import pandas as pd
 
-from . import isotopes
+from . import companions, isotopes
 from .match import Annotator
 
 
@@ -49,15 +49,70 @@ MSI_MORANS_MIN = 0.3
 # the ID can't be pinned to one structure by MS1 alone, so it caps at MSI level 3.
 MSI_AMBIGUOUS_GAP = 1.0
 
+# Maximum theoretical m/z separation (Da) at which a protonated [M+H]+ lipid and an alkali
+# adduct ([M+Na]+ or [M+K]+) coalesce into one unresolved 1D MALDI-TOF peak (e.g. [PC(C:D)+Na]+
+# vs [PC(C+2:D+3)+H]+ differ by 2C - H - Na = +0.0024 Da ≈ 3 ppm at m/z 782, well inside a
+# ~15–25 mDa TOF FWHM when ion mobility is absent).
+ALKALI_CHIMERA_MAX_DA = 0.005
+_ALKALI_ADDUCTS = frozenset({"[M+Na]+", "[M+K]+"})
 
-def _spatial_ok(iso, morans_i=None) -> bool:
+
+def alkali_chimera(best, cands, *, max_delta_da: float = ALKALI_CHIMERA_MAX_DA) -> str:
+    """Return a human-readable warning when ``best`` and an in-window runner-up form an
+    unresolved 1D-m/z ``[M+H]+`` ↔ ``[M+Na]+``/``[M+K]+`` chimera, else ``""``."""
+    if best is None or len(cands) < 2:
+        return ""
+    from .masses import ion_mz
+
+    best_theo = ion_mz(best.lipid.neutral_mass, best.adduct)
+    best_is_h = best.adduct == "[M+H]+"
+    best_is_alk = best.adduct in _ALKALI_ADDUCTS
+    if not (best_is_h or best_is_alk):
+        return ""
+    for other in cands[1:]:
+        if (best_is_h and other.adduct in _ALKALI_ADDUCTS) or (
+            best_is_alk and other.adduct == "[M+H]+"
+        ):
+            other_theo = ion_mz(other.lipid.neutral_mass, other.adduct)
+            delta_da = abs(best_theo - other_theo)
+            if delta_da <= max_delta_da:
+                return (f"unresolved alkali/H+ chimera with {other.lipid.name} "
+                        f"{other.adduct} (Δ={delta_da*1e3:.1f} mDa)")
+    return ""
+
+# Weight of the companion-ion co-localization bonus added to the MSM score when ranking
+# candidates and in the target-decoy FDR: ``MSM + COMPANION_WEIGHT * max(0, r_max)`` where
+# r_max is the best image correlation of a sibling adduct or neutral-loss fragment of the
+# candidate (:func:`companions.companion_evidence`). Additive, so a lone ion is not
+# penalized; 0 restores the plain MSM ranking.
+COMPANION_WEIGHT = 0.25
+
+
+def _spatial_ok(iso, morans_i=None, companion_r=None) -> bool:
     """Whether an annotation carries enough spatial evidence for MSI level 2 — a strong
-    isotopologue co-localization score or a clearly structured image (Moran's I). NaN/absent
-    evidence (e.g. no dataset) reads as *not* spatially supported."""
+    isotopologue co-localization score, a co-localized companion ion, or a clearly
+    structured image (Moran's I). NaN/absent evidence (e.g. no dataset) reads as *not*
+    spatially supported."""
     spat = iso.get("spatial")
     if spat is not None and spat == spat and spat >= MSI_SPATIAL_MIN:
         return True
+    if companion_r is not None and companion_r == companion_r and companion_r >= MSI_SPATIAL_MIN:
+        return True
     return morans_i is not None and morans_i == morans_i and morans_i >= MSI_MORANS_MIN
+
+
+def _companion_bonus(ds, mz, adduct, mode, peak_sorted, match_ppm, image_ppm, norm,
+                     cache, weight=COMPANION_WEIGHT, lipid_class=None) -> float:
+    """``weight * max(0, r_max)`` of the companion evidence for one candidate reading of the
+    observed peak ``mz`` (as ``adduct`` of a ``lipid_class`` lipid, which selects the
+    class-specific neutral losses); 0 without a dataset, without companions, or with
+    weight 0."""
+    if ds is None or weight <= 0 or peak_sorted is None:
+        return 0.0
+    ev = companions.companion_evidence(ds, mz, adduct, mode, peak_sorted, match_ppm,
+                                       image_ppm, norm, cache, lipid_class=lipid_class)
+    r = ev["r_max"]
+    return weight * max(0.0, r) if r == r else 0.0
 
 
 def _candidate_iso(ds, cand, image_ppm, norm, iso_cache):
@@ -74,11 +129,18 @@ def _candidate_iso(ds, cand, image_ppm, norm, iso_cache):
         key=isotopes._iso_key(formula, cand.adduct, cand.mz, image_ppm, norm))
 
 
-def _rerank_by_msm(ds, cands, match_ppm, image_ppm, norm, iso_cache, k=RERANK_TOPK):
+def _rerank_by_msm(ds, cands, match_ppm, image_ppm, norm, iso_cache, k=RERANK_TOPK, *,
+                   mode=None, peak_sorted=None, companion_cache=None,
+                   companion_weight=COMPANION_WEIGHT):
     """Re-rank the top-``k`` mass+prior candidates by their **MSM** score
     (mass x spectral-isotope x spatial-isotope) so a runner-up the priors ranked below the
     winner can be promoted when the image evidence decisively supports it (METASPACE's
     ranking criterion; Palmer et al. 2017). Candidates past ``k`` keep their order after.
+
+    With ``mode`` and the sorted observed ``peak_sorted``, each candidate's score also
+    carries the companion-ion bonus (:func:`_companion_bonus`): two readings of one peak as
+    different adducts predict different sibling positions, so the sibling that is present
+    *and* shares the image decides between them.
 
     Returns ``(reordered_candidates, iso_dict_of_the_new_best)`` — the best candidate's
     isotope scores are reused for the feature row so it isn't re-pulled."""
@@ -88,6 +150,10 @@ def _rerank_by_msm(ds, cands, match_ppm, image_ppm, norm, iso_cache, k=RERANK_TO
         iso = _candidate_iso(ds, c, image_ppm, norm, iso_cache)
         msm = _msm(_mass_score(c.ppm, match_ppm), iso.get("spectral", float("nan")),
                    iso.get("spatial", float("nan")))
+        if mode is not None:
+            msm += _companion_bonus(ds, c.mz, c.adduct, mode, peak_sorted, match_ppm,
+                                    image_ppm, norm, companion_cache, companion_weight,
+                                    lipid_class=c.lipid.lipid_class)
         scored.append((msm, c, iso))
     # MSM desc; exact ties keep the original mass+prior order (stable via the index key).
     order = sorted(range(len(scored)), key=lambda i: (-scored[i][0], i))
@@ -200,17 +266,25 @@ def build_feature_list(ds, peaks, mode: str = "negative", match_ppm: float = 5.0
         from . import spatial as _spatial
         sa = _spatial.spatial_autocorrelation(ds, peak_mzs, tol_ppm=image_ppm, norm=norm)
         morans = dict(zip(sa["mz"], sa["morans_i"]))
+    # Companion-ion evidence (sibling adducts / neutral-loss fragments that share the
+    # candidate's image) on the OBSERVED m/z, which is where the images live. One
+    # pair-correlation cache per build. In-source fragment flags come after the loop: the
+    # class-specific losses need every parent peak's winning class.
+    peak_sorted = np.sort(np.asarray(peak_mzs, float))
+    comp_cache = {}
     rows = []
     for p in peaks:
         mz = float(p["mz"]) if isinstance(p, dict) else float(p)
         intensity = p.get("intensity", np.nan) if isinstance(p, dict) else np.nan
         snr = p.get("snr", np.nan) if isinstance(p, dict) else np.nan
         cands = ann.annotate_mz(mz * cal_factor)     # match at the recalibrated m/z
-        # With a dataset, re-rank candidates by image evidence (MSM) so a runner-up the
-        # priors mis-ranked can win; reuse the new best's isotope scores for the row.
+        # With a dataset, re-rank candidates by image evidence (MSM + companion bonus) so a
+        # runner-up the priors mis-ranked can win; reuse the new best's isotope scores.
         best_iso = None
         if ds is not None and rerank and cands:
-            cands, best_iso = _rerank_by_msm(ds, cands, match_ppm, image_ppm, norm, iso_cache)
+            cands, best_iso = _rerank_by_msm(ds, cands, match_ppm, image_ppm, norm, iso_cache,
+                                             mode=mode, peak_sorted=peak_sorted,
+                                             companion_cache=comp_cache)
         best = cands[0] if cands else None
         # Isotope check using the best candidate's **real** formula + adduct so the M+1/M+2
         # expectation is the true envelope (METASPACE spectral + spatial scores), not a
@@ -227,22 +301,46 @@ def build_feature_list(ds, peaks, mode: str = "negative", match_ppm: float = 5.0
             iso = isotopes.isotope_consistency(ds, mz, charge=1, tol_ppm=image_ppm,
                                                norm=norm, cache=iso_cache)
         parent = _isotope_parent(mz, peak_mzs) if iso_flag.get(mz, False) else ""
+        notes = [parent] if parent else []
         if best:
-            add = isotopes.corroborating_adducts(best.lipid.neutral_mass, mode, peak_mzs_q)
+            add = isotopes.corroborating_adducts(best.lipid.neutral_mass, mode, peak_mzs_q,
+                                                 lipid_class=best.lipid.lipid_class)
+            # Companions of the winning reading that are present AND share its image. With
+            # a dataset these replace the bare m/z coincidence count in the confidence
+            # blend (the ion itself + co-localized siblings); without one the count falls
+            # back to presence alone.
+            comp = companions.companion_evidence(ds, mz, best.adduct, mode, peak_sorted,
+                                                 match_ppm, image_ppm, norm, comp_cache,
+                                                 lipid_class=best.lipid.lipid_class)
+            comp_r = comp["r_max"]
+            n_for_conf = (1 + comp["n_colocalized"]) if ds is not None else len(add)
+            comp_text = "; ".join(f"{lab} {r:.2f}" if r == r else lab
+                                  for lab, _m, r in comp["found"])
+            for lab, _m, r in comp["found"]:
+                if r == r and r >= companions.COMPANION_MIN_R:
+                    notes.append(f"co-localized {lab} r={r:.2f}")
+            has_mobility = bool(ds is not None and getattr(ds, "has_mobility", False))
+            chimera_note = "" if has_mobility else alkali_chimera(best, cands)
+            if chimera_note:
+                notes.append(chimera_note)
             # how decisively the top candidate beat the runner-up (score units ≈ ppm);
             # None when it's the only candidate, which reads as maximally unique
             gap = (best.score - cands[1].score) if len(cands) > 1 else None
-            cd = isotopes.confidence_detail(best.ppm, iso["consistent"], len(add),
+            cd = isotopes.confidence_detail(best.ppm, iso["consistent"], n_for_conf,
                                             ppm_tol=match_ppm, score_gap=gap,
                                             spectral=iso.get("spectral"),
                                             spatial=iso.get("spatial"),
                                             morans=morans.get(mz))
+            if chimera_note and cd["label"] == "High":
+                cd = dict(cd, label="Medium")
             # Metabolomics-Standards-Initiative identification level (Schymanski 2014), MS1-only:
-            # an isobaric tie caps at 3; a clean isotope + spatial match earns 2; otherwise 3.
-            # (MS/MS confirmation, when available, promotes a row to level 1 downstream.)
-            ambiguous_id = bool(len(cands) > 1 and gap is not None and gap < MSI_AMBIGUOUS_GAP)
+            # an isobaric tie or unresolved alkali/H+ chimera caps at 3; a clean isotope +
+            # spatial match earns 2; otherwise 3.
+            ambiguous_id = bool(
+                chimera_note or (len(cands) > 1 and gap is not None and gap < MSI_AMBIGUOUS_GAP)
+            )
             msi_lvl = msi_confidence_level(True, isotope_ok=iso["consistent"],
-                                           spatial_ok=_spatial_ok(iso, morans.get(mz)),
+                                           spatial_ok=_spatial_ok(iso, morans.get(mz), comp_r),
                                            ambiguous=ambiguous_id)
             urls = research_urls(best.lipid.name, best.lipid.lipid_class)
             alts = " | ".join(f"{c.lipid.name} {c.adduct} ({c.ppm:+.1f})"
@@ -259,10 +357,14 @@ def build_feature_list(ds, peaks, mode: str = "negative", match_ppm: float = 5.0
                 "isotope_spatial": round(float(iso.get("spatial")), 3)
                     if iso.get("spatial") == iso.get("spatial") else "",
                 "isotope_ok": iso["consistent"], "adducts_seen": ",".join(add), "n_adducts": len(add),
+                "companions": comp_text,
+                "companion_r": round(float(comp_r), 3) if comp_r == comp_r else "",
+                "n_companions": comp["n_colocalized"],
+                "in_source_fragment_of": "",
                 "isotopologue": iso_flag.get(mz, False),
                 "spatial_morans_i": round(float(morans.get(mz, 0.0)), 3),
                 "confidence": cd["label"], "confidence_score": cd["score"],
-                "confidence_why": " · ".join(cd["reasons"] + ([parent] if parent else [])),
+                "confidence_why": " · ".join(cd["reasons"] + notes),
                 "msi_level": msi_lvl,
                 "pubmed_url": urls["pubmed"], "europepmc_url": urls["europepmc"], "scholar_url": urls["scholar"],
             })
@@ -278,13 +380,33 @@ def build_feature_list(ds, peaks, mode: str = "negative", match_ppm: float = 5.0
                 "isotope_spatial": round(float(iso.get("spatial")), 3)
                     if iso.get("spatial") == iso.get("spatial") else "",
                 "isotope_ok": iso["consistent"], "adducts_seen": "", "n_adducts": 0,
+                "companions": "", "companion_r": "", "n_companions": 0,
+                "in_source_fragment_of": "",
                 "isotopologue": iso_flag.get(mz, False),
                 "spatial_morans_i": round(float(morans.get(mz, 0.0)), 3), "confidence": "unidentified",
                 "confidence_score": "",
-                "confidence_why": " · ".join(["no match within tolerance"] + ([parent] if parent else [])),
+                "confidence_why": " · ".join(["no match within tolerance"] + notes),
                 "msi_level": 5,
                 "pubmed_url": "", "europepmc_url": "", "scholar_url": "",
             })
+    # In-source fragment flags (rMSIfragment rule): a peak one neutral loss below a more
+    # intense peak with the same image. The class-specific losses are applied from parents
+    # whose winning class produces them, so the flags need the finished annotations. A
+    # flagged row's mass match is to the wrong molecule: its MSI level caps at 3.
+    if ds is not None:
+        parents = {r["mz"]: (r["class"], r["adduct"]) for r in rows if r["lipid"]}
+        fragments = companions.flag_in_source_fragments(ds, peaks, image_ppm=image_ppm,
+                                                        norm=norm, cache=comp_cache,
+                                                        parents=parents)
+        fragments = {round(m, 4): tag for m, tag in fragments.items()}
+        for r in rows:
+            tag = fragments.get(r["mz"])
+            if not tag:
+                continue
+            r["in_source_fragment_of"] = tag
+            r["confidence_why"] = " · ".join(filter(None, [r["confidence_why"], tag]))
+            if r["lipid"]:
+                r["msi_level"] = max(int(r["msi_level"]), 3)
     df = pd.DataFrame(rows)
     df.attrs["mass_offset_ppm"] = float(offset_ppm)       # 0.0 when the gate left the list as-is
     df.attrs["n_calibration_matches"] = int(n_cal)
@@ -329,8 +451,17 @@ def _decoy_pattern(formula: dict, base_mz: float, n_peaks: int = 3):
 
 def estimate_fdr(peak_mzs, mode: str = "negative", ppm: float = 5.0, db=None,
                  ds=None, norm: str = "tic", image_ppm: float = 50.0,
-                 n_decoy: int = 20, iso_cache=None, offset_ppm: float = 0.0) -> dict:
+                 n_decoy: int = 20, iso_cache=None, offset_ppm: float = 0.0,
+                 companion_weight: float = COMPANION_WEIGHT) -> dict:
     """Per-annotation target–decoy FDR for a peak list (METASPACE-style).
+
+    With ``ds``, every score (target and decoy alike) also carries the companion-ion bonus
+    ``companion_weight * max(0, r_max)`` (:func:`_companion_bonus`): the best image
+    correlation of a sibling adduct or neutral-loss fragment present in the peak list at a
+    fixed offset from the observed peak. A decoy reads the observed peak as the mode's base
+    ion and looks up companions at the same offsets, so the null measures how often a random
+    m/z has a peak at a fixed delta with a correlated image. ``companion_weight=0`` restores
+    the plain MSM score.
 
     ``offset_ppm`` applies the same per-dataset mass recalibration as
     :func:`build_feature_list` (match at ``mz / (1 + offset_ppm·1e-6)``) so the FDR is computed
@@ -381,6 +512,15 @@ def estimate_fdr(peak_mzs, mode: str = "negative", ppm: float = 5.0, db=None,
     base = db if db is not None else build_database()
     ann = Annotator(mode=mode, ppm_tol=ppm, db=base)
     cal_factor = 1.0 / (1.0 + offset_ppm * 1e-6) if offset_ppm else 1.0   # recalibrated match m/z
+    # Companion lookups and images run on the OBSERVED m/z (where the images live); the
+    # same pair cache serves targets and decoys. Decoys read the peak as the base ion.
+    peak_sorted = np.sort(peak_mzs)
+    comp_cache = {}
+    base_adduct = "[M-H]-" if mode == "negative" else "[M+H]+"
+
+    def bonus(peak_mz, adduct, lipid_class):
+        return _companion_bonus(ds, peak_mz, adduct, mode, peak_sorted, ppm, image_ppm, norm,
+                                comp_cache, companion_weight, lipid_class=lipid_class)
 
     def score_pattern(formula, adduct, peak_mz, decoy_base=None):
         if ds is None or not formula:
@@ -408,7 +548,8 @@ def estimate_fdr(peak_mzs, mode: str = "negative", ppm: float = 5.0, db=None,
         s = None
         for c in cands[:RERANK_TOPK]:
             spec, spat = score_pattern(c.lipid.formula, c.adduct, mzc)
-            msm = _msm(_mass_score(c.ppm, ppm), spec, spat)
+            msm = (_msm(_mass_score(c.ppm, ppm), spec, spat)
+                   + bonus(float(mz), c.adduct, c.lipid.lipid_class))
             if s is None or msm > s:
                 s = msm
         target_scores.append(s)
@@ -427,16 +568,19 @@ def estimate_fdr(peak_mzs, mode: str = "negative", ppm: float = 5.0, db=None,
     # Sort the base lipids by neutral mass ONCE. Each decoy element adds a constant
     # offset `em` to every neutral mass, which preserves the ascending order, so the
     # per-element decoy m/z list is just `base_mz + em` — no re-sort per element.
-    base_sorted = sorted(((l.neutral_mass, l.formula) for l in base), key=lambda t: t[0])
+    base_sorted = sorted(((l.neutral_mass, l.formula, l.lipid_class) for l in base),
+                         key=lambda t: t[0])
     base_mz = np.array([t[0] for t in base_sorted], dtype=float)
     base_formula = [t[1] for t in base_sorted]
+    base_class = [t[2] for t in base_sorted]     # a decoy keeps its lipid's class-specific losses
     decoy_per_element = []        # one ascending-sorted score array per sampled element
     decoy_hits = 0
     for _sym, em in elements:
         dmz = (base_mz + em).tolist()
         scores_e = []
-        for mz in peak_mzs:
-            mz = float(mz) * cal_factor              # recalibrated match m/z (same as targets)
+        for mz_obs in peak_mzs:
+            mz_obs = float(mz_obs)
+            mz = mz_obs * cal_factor                 # recalibrated match m/z (same as targets)
             win = mz * ppm / 1e6
             lo = bisect.bisect_left(dmz, mz - win)
             hi = bisect.bisect_right(dmz, mz + win)
@@ -446,7 +590,7 @@ def estimate_fdr(peak_mzs, mode: str = "negative", ppm: float = 5.0, db=None,
             bestk = min(range(lo, hi), key=lambda k: abs(dmz[k] - mz))
             spec, spat = score_pattern(base_formula[bestk], None, mz, decoy_base=dmz[bestk])
             scores_e.append(_msm(_mass_score((mz - dmz[bestk]) / dmz[bestk] * 1e6, ppm),
-                                 spec, spat))
+                                 spec, spat) + bonus(mz_obs, base_adduct, base_class[bestk]))
         decoy_hits += len(scores_e)
         decoy_per_element.append(np.sort(np.asarray(scores_e, float)))
 

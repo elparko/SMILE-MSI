@@ -165,15 +165,32 @@ def isotope_consistency(ds, mz: float, charge: int = 1, tol_ppm: float = 100.0,
             "spectral": float("nan"), "spatial": float("nan")}
 
 
-def corroborating_adducts(neutral_mass: float, mode: str, peak_mzs, tol_ppm: float = 20.0):
-    """Which adduct ions of a neutral mass are present among ``peak_mzs``.
+def corroborating_adducts(neutral_mass: float, mode: str, peak_mzs, tol_ppm: float = 20.0,
+                          lipid_class: str | None = None):
+    """Which chemically permitted adduct ions of a neutral mass are present among ``peak_mzs``.
 
-    Returns the list of adduct names found (e.g. ``['[M-H]-', '[M+Cl]-']``); two or
+    Returns the list of adduct names found (e.g. ``['[M-CH3]-', '[M+Cl]-']``); two or
     more is strong corroboration that the assignment is real."""
+    from .match import (
+        _CLASS_ADDUCT_BLOCKLIST,
+        _MULTICHARGE_ADDUCT_CLASSES,
+        _bare_class,
+        adduct_charge,
+    )
+
     peak_mzs = np.asarray(peak_mzs, float)
     adducts = NEG_ADDUCTS if mode == "negative" else POS_ADDUCTS
+    blocked = _CLASS_ADDUCT_BLOCKLIST.get(_bare_class(lipid_class), ()) if lipid_class else ()
     found = []
     for add in adducts:
+        if add in blocked:
+            continue
+        if (
+            lipid_class
+            and adduct_charge(add) > 1
+            and lipid_class not in _MULTICHARGE_ADDUCT_CLASSES.get(add, ())
+        ):
+            continue
         target = ion_mz(neutral_mass, add)
         win = target * tol_ppm / 1e6
         if np.any(np.abs(peak_mzs - target) <= win):

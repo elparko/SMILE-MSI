@@ -5,7 +5,33 @@ All notable changes to SMILE MSI. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+
+### Changed
+
 ### Fixed
+
+## [2.1.0] — Analysis chat, Reviewer, lipizones and N-glycans — 2026-10-14
+
+### Fixed
+- **Opening a bare imzML file from scripts, MCP or the chat no longer fails when it has no saved session.**
+- **The chat clears the API key when the provider or the local server URL changes.** A key
+  typed for one provider is no longer sent to another one.
+- **Windows: the cross-drive path check in chat tool results no longer drops the result.** A
+  result file on another drive letter than the data folder now gives a normal "not shared" answer
+  instead of an error that removed the whole result.
+- **A saved glycan setup is applied again when the saved lipid database file is missing.** The
+  glycan settings no longer depend on that file.
+- **The feature table shows real intensities.** Values below 1 showed as 0 or 1. Small values now
+  show three significant figures, and large values show with a thousands separator.
+- **Analysis result tables show rounded numbers.** Tables showed raw 15-digit floats. Sorting,
+  Copy and CSV export still use the full-precision values.
+- **Fit keeps the ion image above the colour legend.** A fitted image no longer sits under the
+  legend at the bottom right of the view.
+- **Exported side panels no longer overlap.** The subtitle and the "mean spectrum" caption now get
+  space from the font height.
+- **The status bar clears after a job ends.** "Working…" and the busy bar stayed after a job
+  finished or failed.
 - **The same ion no longer changes intensity mid-session.** `run_analysis(...)` in scripts (and
   the MCP / chat tool of the same name) let a registry step extract at its own default window
   (50 ppm) instead of the session's tolerance, so after e.g. segmentation an ion's values were
@@ -62,6 +88,65 @@ All notable changes to SMILE MSI. Format loosely follows
   the report-book table preview, the cohort roster, the lipid tree, the segment table, the
   feature-lists manager, the shared-cluster table, the co-localization pairs, the cache list and
   the nested lipid-class test. The status bar says how many rows and columns went.
+- **Lipizones with the atlas' own method, EUCLID** (`euclid.py`, `backspin.py`; `lipizones(method=
+  "euclid")`, now the default; Analyze ▸ Lipizones *Method*; Cohort segmentation ▸ *Lipizones* /
+  *Learn on*). A port of the La Manno lab's EUCLID lipizone clustering (github.com/lamanno-epfl/
+  EUCLID, BSD-3-Clause; Fusar Bassini et al., bioRxiv 2025.10.13.682018). Lipids are embedded by
+  seeded NMF (one factor per community of the absolute lipid-correlation graph, resolution chosen
+  by `Q^0.7·log(C+1)`), Harmony removes section effects, and the reconstructed lipid matrix is cut
+  recursively: local seeded NMF, factor ranking and combination search, k-means (K = 60) over
+  `[local, parent/1.5, global/2]`, a backSPIN cut of the centroids, then EUCLID's acceptance rules
+  (more than 2 differential lipids, continuity across sections, a child above 150 pixels) and a
+  boosted classifier that must reach 60 % accuracy on held-out sections. Results carry EUCLID's
+  six-digit lipizone ids, its class-colormap colours (the new *Atlas* colour scheme, the default
+  for EUCLID results) and, per split, the classifier accuracy and the number of differential
+  lipids. Joint runs harmonize across slides and can **learn on one group and transfer the tree
+  to every slide** (EUCLID's case/control flow). Deviations from EUCLID's code are listed in
+  `euclid.py` and `METHODS.md`; the main one: on a single section, where EUCLID's continuity test
+  cannot pass, a spatial-coherence test (kappa ≥ 0.2) takes its place. The earlier method stays
+  available as `method="bisect"`.
+- **Lipizones: hierarchical lipid territories** (`lipizones.py`, `gui/lipizoneview.py`, Analyze ▸
+  Segmentation ▸ **Lipizones**, script `lipizones(...)`, plan 27). After the spatial lipid atlas
+  of the mouse brain, the tissue is split in two again and again into a tree of lipid-defined
+  territories. A split is kept only when it forms territories: neighbouring pixels must agree
+  beyond chance (kappa). A model trained on half the tissue must also reproduce it on the other
+  half (adjusted Rand index), using whole sections when the slide carries two or more and a
+  spatial checkerboard otherwise, so a batch effect in one section never becomes a lipizone. Each
+  lipid is weighted by its spatial autocorrelation inside the territory being split, so a
+  territory marked by a single lipid is not outvoted by normalization noise. The result view
+  draws every pixel as a dot coloured by lipizone, like the atlas' zoom-in, with a t-SNE of the
+  pixels in the same colours. A level slider walks the tree, and three colour schemes are
+  offered: hierarchy, lipid similarity and distinct. Click-to-highlight lists each lipizone's
+  marker lipids and each split's driving ions. A *Composition* tab gives each region's share per
+  lipizone, for comparing conditions. *Apply* makes regions or a segmentation from any level, or
+  splits one lipizone by region for a within-lipizone A-vs-B. *Export* saves the atlas figure
+  (dot map plus inset) and CSV tables. Runs re-open from History with the full view.
+  Across animals, **Cohort segmentation ▸ Joint lipizones** builds one tree over the ticked
+  slides (the slides are the held-out units) and opens a tab with a lipizone view per sample in
+  shared colours, plus the composition by sample with group means and their difference
+  (`lipizones_joint`, `sample_composition`).
+- The analysis dialog's settings now sit under a **Settings (n)** fold. It closes automatically
+  when a canvas-sized result (the lipizone map) appears.
+- **N-glycan analysis structure** (`glycan.py`, Data ▸ *N-glycan database…*, Analyze ▸ **Glycans**,
+  script `glycan_profile` / `glycan_comparison` / `annotate(database=…)`, plan 26). Released
+  N-glycans are annotated as **monosaccharide compositions** (Hex₅HexNAc₄dHex₁NeuAc₂ — never a
+  structure: linkage and branching are not recoverable from an MS1 image) through the same
+  annotator, isotope scoring, FDR and class statistics as the lipids; the class label
+  (oligomannose / paucimannose / hybrid / complex) follows the mammalian biosynthetic rules and
+  carries the alternatives the same counts could be. Because N-glycan compositions sit on one
+  ordered processing pathway (Man₉ → … → Man₅ → MGAT1 → MAN2 → MGAT2 → Gal → Sia / Fuc / HNK-1),
+  the module encodes that pathway as enzyme-labelled edges and reads out **enzyme flux** as
+  product/substrate log-ratios (Man₅/Man₉ = mannosidase-I throughput, FA2G2/A2G2 = FUT8, …) next
+  to **trait indices** (oligomannose fraction, mean mannose, fucosylation / sialylation / HNK-1
+  indices, antennarity). *Glycan profile* summarises them per group; *Glycan readouts (A vs B)*
+  tests each readout with the exact AUC + test (across ROI replicates when present). The two
+  readout families separate *incomplete Golgi processing* from *altered terminal decoration* —
+  different enzymes, different mechanisms. Species (NeuGc / α-Gal), sialic-acid stabilisation
+  chemistry (ethyl ester / amide / dimethylamide, or linkage-specific splitting) and reducing end
+  are options; the choice is remembered across launches and can sit alongside the lipid classes.
+  Cohort tables get the same readouts through `glycan.cohort_readouts`, and the cohort views now
+  annotate against the active database (glycans included). `demo.make_synthetic(kind="glycan")`
+  is a positive-mode released-glycan section with both stories planted.
 - **Calibrate each region separately.** Samples in different embedding media on one slide
   drift by different amounts, and a single slide-wide lock mass fits the average of those
   populations and leaves every one of them mis-assigned. Data ▸ Calibration check gained a
@@ -197,6 +282,11 @@ All notable changes to SMILE MSI. Format loosely follows
   *Locate dataset* prompt remains the fallback.
 
 ### Changed
+- **Annotator: per-record acidic-site count** (`Lipid.charge_sites`, `match.py`). Multiply-charged
+  negative adducts (`[M-2H]2-`, `[M-3H]3-`) are now also enumerated for any record that declares
+  enough acidic sites (a disialylated glycan), not only for the class-listed gangliosides;
+  `[M+2H]2+` stays class-gated. Glycan classes join the `[M+Na]+`/`[M+K]+`/`[M-H]-` adduct
+  priors and are never enumerated under `[M+NH4]+`. The lipid database is unchanged.
 - **A disk-backed slide is read once on open, not twice** (`MSIDataset.build_mz_cube(prime=True)`,
   `gui/main.py` `_prepare_imzml`). Prime (mean spectrum, per-pixel TIC/RMS/median) is folded
   into cube pass 1 for slides that do not fit in RAM, and the load bar now covers the whole

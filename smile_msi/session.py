@@ -99,7 +99,7 @@ def build_session(*, source, settings, peaks, active_mz=None, labels=None,
         "segmentation": seg,
         "regions": {"A": idx_list(region_a), "B": idx_list(region_b)},
         # named regions: cluster groups and/or drawn ROI 'sample' regions (+ sub-regions)
-        "named_regions": [{"name": str(r["name"]), "color": str(r["color"]),
+        "named_regions": [{"name": str(r["name"]), "color": str(r.get("color") or "#888888"),
                            "segments": sorted(int(s) for s in r.get("segments", [])),
                            "mask": idx_list(r.get("mask")),
                            "parent": r.get("parent"),

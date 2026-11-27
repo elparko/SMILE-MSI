@@ -1078,6 +1078,7 @@ class RightPanelMixin:
     def _toggle_color_overlay(self, on):
         # the colormap only applies to the single-ion view; grey it out in overlay mode
         self.cmap_combo.setEnabled(not on)
+        self._overlay_fit_pending = bool(on)
         self.refresh_ion_image()
 
     def _window_target_peaks(self):

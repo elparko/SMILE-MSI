@@ -707,3 +707,32 @@ def test_show_file_does_not_reveal_whether_outside_files_exist():
     for path in ("/etc/hosts", "/etc/definitely_not_here_xyz"):
         with pytest.raises(PermissionError):
             a.toolbox.show_file(path)
+
+
+def test_changing_provider_or_base_url_drops_the_stored_key(server):
+    _httpd, state, url = server
+    base = url.split("/?")[0]
+    state.config.update({"provider": "claude", "api_key": "sk-claude"})
+    _req(base + "/api/config", token=state.token, body={"provider": "local"})
+    assert "api_key" not in state.config
+    state.config["api_key"] = "sk-local"
+    _req(base + "/api/config", token=state.token,
+         body={"provider": "local", "base_url": "http://example.test/v1"})
+    assert "api_key" not in state.config
+    state.config["api_key"] = "sk-local"
+    _req(base + "/api/config", token=state.token, body={"model": "m"})
+    assert state.config["api_key"] == "sk-local"
+    _req(base + "/api/config", token=state.token,
+         body={"provider": "claude", "api_key": "sk-new"})
+    assert state.config["api_key"] == "sk-new"
+
+
+def test_shareable_treats_a_different_drive_as_outside(tmp_path, monkeypatch):
+    f = tmp_path / "a.png"
+    f.write_bytes(b"x")
+
+    def raises(_paths):
+        raise ValueError("Paths don't have the same drive")
+
+    monkeypatch.setattr(tools.os.path, "commonpath", raises)
+    assert tools.shareable(str(f)) is False

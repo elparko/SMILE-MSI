@@ -117,7 +117,7 @@ CONVERTED = {"find_peaks", "find_spatial_features", "marker_panel", "filter_auc"
              "shrunken_centroids", "dgmm",
              "colocalize", "coloc_modules", "region_correlation",
              "plsda", "classify_cv", "classify_map", "shap_biomarkers",
-             "pca", "nmf", "embedding",
+             "pca", "nmf", "embedding", "lipizones",
              "discriminating_features", "multigroup_features", "region_membership",
              "roi_localization", "roi_comparison", "region_comparison",
              "class_comparison", "class_composition"}
