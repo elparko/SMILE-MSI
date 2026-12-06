@@ -856,3 +856,230 @@ def test_find_moved_source_requires_unique_match_with_ibd(tmp_path):
     (b / "slide.imzML").write_bytes(b"x"); (b / "slide.ibd").write_bytes(b"y")
     assert find_moved_source(missing, [str(a), str(b)]) is None    # ambiguous → never guess
     assert find_moved_source(missing, [str(a), str(a)]) == str(a / "slide.imzML")  # same root twice
+
+
+# --------------------------------------------------------------------------- #
+# Regression tests: SectionLoader preprocessing/cube reuse, session cache,
+# vectorized group_comparison, pseudobulk_tidy, single-pass pseudobulk_table
+# --------------------------------------------------------------------------- #
+def test_section_loader_applies_saved_session_preprocessing(home, tmp_path):
+    """SectionLoader must re-apply the slide's saved session preprocessing/recalibration so
+    recalibrated slides are not analyzed from raw uncalibrated spectra."""
+    from smile_msi import demo
+
+    src = str(tmp_path / "recal.imzML")
+    demo.write_synthetic_imzml(src, width=4, height=4, seed=7)
+    sp = str(tmp_path / "recal.json")
+    pp_cfg = {"normalize": "vector"}
+    session.save_session(sp, session.build_session(
+        source=src, settings={}, peaks=[], n_pixels=16, preprocessing=pp_cfg))
+
+    ref = cohort.SampleRef(name="recal", session_path=sp, source=src, n_pixels=16)
+    loader = cohort.SectionLoader(dense=False)
+    try:
+        ds, pix = loader.load(ref)
+        assert pix is None
+        assert ds.preprocessing == pp_cfg
+        assert len(ds.transforms) == 1
+        _mz, inten = ds._read(0)
+        assert np.linalg.norm(inten) == pytest.approx(1.0, abs=1e-5)
+    finally:
+        loader.close()
+
+
+def test_section_loader_restores_cube_for_processed_mode_and_checks_pp_hash(home, tmp_path):
+    """_restore_sidecar must work for processed-mode slides (shared_axis() is None) and must
+    include the preprocessing hash in the cube fingerprint so raw cubes aren't served to
+    recalibrated slides."""
+    from scipy import sparse
+    from smile_msi import headless, library
+
+    class _ProcessedStore:
+        def shared_axis(self):
+            return None
+
+    class _FakeProcessedDS:
+        def __init__(self, pp=None):
+            self.store = _ProcessedStore()
+            self.n_pixels = 4
+            self.width = 2
+            self.height = 2
+            self.coordinates = np.array([[1, 1], [2, 1], [1, 2], [2, 2]], dtype=np.int32)
+            self.mz_range = (400.0, 900.0)
+            self.preprocessing = pp
+            self._cube = None
+            self._mean = None
+            self._pix = None
+
+    sp = str(tmp_path / "proc.json")
+    axis = np.array([500.0, 600.0, 700.0], dtype=np.float64)
+    mat = sparse.csc_matrix(np.ones((4, 3), dtype=np.float32))
+    edges = np.array([450.0, 550.0, 650.0, 750.0], dtype=np.float64)
+
+    # Save cube under raw fingerprint (no preprocessing)
+    ds_raw = _FakeProcessedDS(pp=None)
+    raw_fp = headless.cube_fingerprint(ds_raw)
+    assert raw_fp == library.dataset_fingerprint(ds_raw)
+    assert session.save_cube(sp, (axis, mat, edges), fingerprint=raw_fp) is not None
+
+    ref = cohort.SampleRef(name="proc", session_path=sp, source="/d/proc.imzML")
+    loader = cohort.SectionLoader(dense=False)
+
+    # Processed-mode raw slide restores the cube (no longer refused because shared_axis is None)
+    assert loader._restore_sidecar(ds_raw, ref) is True
+    assert ds_raw._cube is not None
+
+    # Slide with active preprocessing must NOT reuse the raw cube
+    ds_pp = _FakeProcessedDS(pp={"normalize": "vector"})
+    assert loader._restore_sidecar(ds_pp, ref) is False
+    assert ds_pp._cube is None
+
+    # Once a cube is saved under the preprocessed fingerprint, it IS restored
+    pp_fp = headless.cube_fingerprint(ds_pp)
+    assert "|pp:" in pp_fp
+    assert session.save_cube(sp, (axis, mat, edges), fingerprint=pp_fp) is not None
+    assert loader._restore_sidecar(ds_pp, ref) is True
+    assert ds_pp._cube is not None
+
+
+def test_session_json_cache_avoids_reparsing_per_region(home, monkeypatch, tmp_path):
+    """Repeated sample_load_problem calls across regions of the same slide parse the JSON once,
+    and rewriting the session file invalidates the cache."""
+    raw = tmp_path / "slide.imzML"; raw.write_text("x")
+    sp = str(tmp_path / "slide.json")
+    session.save_session(sp, session.build_session(
+        source=str(raw), settings={}, peaks=[], n_pixels=10,
+        named_regions=[{"name": f"R{k}", "mask": np.arange(10) == k} for k in range(5)]))
+
+    calls = {"n": 0}
+    real = session.load_session
+    monkeypatch.setattr(session, "load_session",
+                        lambda p, *a, **k: (calls.__setitem__("n", calls["n"] + 1), real(p, *a, **k))[1])
+    cohort._SESSION_CACHE.clear()
+
+    refs = [cohort.SampleRef(name=f"R{k}", session_path=sp, source=str(raw), region=f"R{k}")
+            for k in range(5)]
+    for r in refs:
+        assert cohort.sample_load_problem(r) is None
+    assert calls["n"] == 1                            # parsed once, reused for all 5 regions
+
+    # Rewriting the file invalidates the cache (mtime/ino/size changes)
+    session.save_session(sp, session.build_session(
+        source=str(raw), settings={}, peaks=[], n_pixels=10,
+        named_regions=[{"name": "R0", "mask": np.arange(10) == 0}]))
+    assert cohort.sample_load_problem(refs[1]) is not None
+    assert calls["n"] == 2
+
+
+def test_group_comparison_vectorized_matches_reference_all_methods():
+    """Vectorized group_comparison must match per-column scipy reference across mwu (mixed
+    untied, tied, constant, and NaN/incomplete columns), welch, student, and paired modes."""
+    import pandas as pd
+    from scipy.stats import mannwhitneyu, ttest_ind, ttest_rel, wilcoxon
+    from smile_msi.spatial import _bh_fdr
+
+    rng = np.random.default_rng(202615)
+    n_a, n_b, n_feat = 5, 6, 30
+    M = rng.uniform(1.0, 100.0, (n_a + n_b, n_feat))
+    M[:, 0] = 42.0                                    # constant column across both groups
+    M[:, 1] = np.round(M[:, 1] / 10.0) * 10.0         # tied column (small-n asymptotic)
+    M[0, 2] = np.nan                                  # incomplete column (1 NaN in A)
+    M[n_a:, 3] = np.nan                               # untestable column (0 in B)
+    M[:n_a, 4] = 5.0; M[n_a:, 4] = 10.0               # zero-variance within both, distinct means
+
+    targets = [700.0 + j for j in range(n_feat)]
+    cols = cohort.feature_columns(targets)
+    groups = ["A"] * n_a + ["B"] * n_b
+    refs = [cohort.SampleRef(name=f"s{i}", session_path="", group=groups[i],
+                             meta={"subj": f"p{i % 5}"}) for i in range(n_a + n_b)]
+    tbl = pd.DataFrame(M, index=[f"s{i}" for i in range(n_a + n_b)], columns=cols)
+    tbl.insert(0, "group", groups)
+    tbl.attrs["targets"] = targets
+    tbl.attrs["refs"] = refs
+
+    for method in ("mwu", "welch", "student"):
+        res = cohort.group_comparison(tbl, "A", "B", method=method)
+        by_mz = res.set_index("mz")
+        ref_p = np.full(n_feat, np.nan)
+        for j, t in enumerate(targets):
+            a = M[:n_a, j]; a = a[~np.isnan(a)]
+            b = M[n_a:, j]; b = b[~np.isnan(b)]
+            if a.size >= 2 and b.size >= 2:
+                if method == "mwu":
+                    pv = 1.0 if np.ptp(np.concatenate([a, b])) == 0.0 else float(
+                        mannwhitneyu(a, b, alternative="two-sided")[1])
+                elif method == "welch":
+                    pv = float(ttest_ind(a, b, equal_var=False).pvalue)
+                else:
+                    pv = float(ttest_ind(a, b, equal_var=True).pvalue)
+                ref_p[j] = pv if np.isfinite(pv) else np.nan
+        ref_q = np.full(n_feat, np.nan)
+        ok = np.isfinite(ref_p)
+        ref_q[ok] = _bh_fdr(ref_p[ok])
+        assert res.attrs["n_testable"] == int(ok.sum())
+        for j, t in enumerate(targets):
+            if np.isnan(ref_p[j]):
+                assert np.isnan(by_mz.loc[t, "p_value"])
+                assert np.isnan(by_mz.loc[t, "q_value"])
+            else:
+                assert by_mz.loc[t, "p_value"] == pytest.approx(ref_p[j], rel=1e-10, abs=1e-12)
+                assert by_mz.loc[t, "q_value"] == pytest.approx(ref_q[j], rel=1e-10, abs=1e-12)
+
+    # Paired tests (paired-t and wilcoxon)
+    for method in ("paired-t", "wilcoxon"):
+        res = cohort.group_comparison(tbl, "A", "B", method=method, paired=True, pair_by="subj")
+        by_mz = res.set_index("mz")
+        for j, t in enumerate(targets):
+            pa, pb = M[:5, j], M[5:10, j]
+            both = (~np.isnan(pa)) & (~np.isnan(pb))
+            a, b = pa[both], pb[both]
+            if a.size >= 2 and np.any(a != b):
+                if method == "paired-t":
+                    pv = float(ttest_rel(a, b).pvalue)
+                else:
+                    pv = float(wilcoxon(a, b, zero_method="wilcox")[1])
+                if np.isfinite(pv):
+                    assert by_mz.loc[t, "p_value"] == pytest.approx(pv, rel=1e-10, abs=1e-12)
+                else:
+                    assert np.isnan(by_mz.loc[t, "p_value"])
+            else:
+                assert np.isnan(by_mz.loc[t, "p_value"])
+
+
+def test_pseudobulk_table_single_pass_matches_two_pass(home, tmp_path):
+    """Single-pass extraction + norm on a lazy unprimed MSIDataset must match the primed
+    two-pass path for both norm_scope='tissue' and norm_scope='slide'."""
+    from smile_msi import demo, msi
+
+    src = str(tmp_path / "pb.imzML")
+    demo.write_synthetic_imzml(src, width=6, height=6, seed=11)
+    sp = str(tmp_path / "pb.json")
+    r1_mask = np.arange(36) < 12
+    r2_mask = (np.arange(36) >= 12) & (np.arange(36) < 24)
+    session.save_session(sp, session.build_session(
+        source=src, settings={}, peaks=[], n_pixels=36,
+        named_regions=[{"name": "R1", "mask": r1_mask}, {"name": "R2", "mask": r2_mask}]))
+    refs = [
+        cohort.SampleRef(name="s::R1", session_path=sp, source=src, group="A", region="R1"),
+        cohort.SampleRef(name="s::R2", session_path=sp, source=src, group="A", region="R2"),
+    ]
+    targets = [400.0, 500.0, 600.0, 700.0, 800.0]
+
+    for scope_mode in ("tissue", "slide"):
+        # Lazy unprimed → single-pass path
+        tbl_sp = cohort.pseudobulk_table(refs, targets, norm="tic", summary="median",
+                                         norm_scope=scope_mode)
+        # Pre-primed dense → reference two-pass path
+        ds_ref = msi.MSIDataset.from_imzml(src, lazy=False)
+        ds_ref.prime()
+        pix_map = {"s::R1": np.flatnonzero(r1_mask), "s::R2": np.flatnonzero(r2_mask)}
+
+        class _RefLoader:
+            def load(self, r):
+                return ds_ref, pix_map[r.name]
+
+        tbl_ref = cohort.pseudobulk_table(refs, targets, norm="tic", summary="median",
+                                          norm_scope=scope_mode, loader=_RefLoader())
+        feat_cols = [c for c in tbl_sp.columns if c != "group"]
+        assert np.allclose(tbl_sp[feat_cols].to_numpy(dtype=float),
+                           tbl_ref[feat_cols].to_numpy(dtype=float), rtol=1e-5, atol=1e-6)

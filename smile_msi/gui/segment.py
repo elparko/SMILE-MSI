@@ -14,7 +14,7 @@ from .common import (PALETTE, REGION_PALETTE, HILITE, MUTED_QSS, GUIDE_LINE, Con
                      NoScrollComboBox, NoScrollSlider, NoScrollSpinBox)
 from .dendrogram import DendrogramView
 from .scope import ScopeBar
-from . import filedialogs
+from . import common, filedialogs
 
 # Default padding around an ROI's bounding box when auto-cropping an export to it, as a
 # fraction of the ROI's extent — so the region sits in a little context, not flush to the edge.
@@ -224,8 +224,10 @@ class SegmentTabMixin:
         midw = QtWidgets.QWidget()
         mid = QtWidgets.QVBoxLayout(midw)
         mid.setContentsMargins(0, 0, 0, 0)
-        mid.addWidget(QtWidgets.QLabel("Segments at this detail — hover or arrow-key a row to "
-                                       "peek, tick to keep it shown, then 'Add checked to…' or right-click"))
+        _seg_hdr = QtWidgets.QLabel("Segments at this detail — hover or arrow-key a row to "
+                                    "peek, tick to keep it shown, then 'Add checked to…' or right-click")
+        _seg_hdr.setWordWrap(True)                       # never clip in a narrow column
+        mid.addWidget(_seg_hdr)
         self.seg_table = QtWidgets.QTableWidget()
         self.seg_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.seg_table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
@@ -249,10 +251,12 @@ class SegmentTabMixin:
                                          on_change=self._update_seg_preview)
         mid.addWidget(self._seg_bulk)
         mid.addWidget(self.seg_table)
-        mid.addWidget(self._muted(QtWidgets.QLabel(
+        _seg_note = self._muted(QtWidgets.QLabel(
             "Tick segments, then group them into a region. The 'region' column shows "
             "what's already assigned. Right-click a segment for Add/Remove/Merge/"
-            "Increase-detail; double-click a row to drill into it.")))
+            "Increase-detail; double-click a row to drill into it."))
+        _seg_note.setWordWrap(True)
+        mid.addWidget(_seg_note)
         # --- region grouping: clear, big targets in two rows ------------------
         exp = QtWidgets.QSizePolicy.Expanding
 
@@ -267,8 +271,7 @@ class SegmentTabMixin:
                 b.clicked.connect(slot)
             return b
 
-        row1 = QtWidgets.QHBoxLayout()
-        row1.setSpacing(6)
+        row1 = common.FlowLayout(spacing=6)              # wraps instead of clipping labels
         b_newreg = _bigbtn("New region from checked",
                            "Create a new named region from the ticked/selected segments",
                            self._new_region_from_target)
@@ -373,29 +376,57 @@ class SegmentTabMixin:
         pix.fill(QtGui.QColor(hexc))
         return QtGui.QIcon(pix)
 
+    def _seg_label_grid(self):
+        """Return a cached 2D integer label grid for ``self.seg.label_image`` where
+        ``0`` = off-tissue / ``-1`` / out-of-range and ``cl + 1`` = cluster ``cl``
+        (``0..n_clusters-1``). Uses ``uint8`` for <= 254 clusters and ``uint16`` for
+        <= 65534 clusters so ``lut[grid]`` is a compact, single-pass gather."""
+        label_img = self.seg.label_image
+        n = int(self.seg.n_clusters)
+        cached = getattr(self, "_seg_lut_cache", None)
+        if cached is not None and cached[0] is label_img and cached[1] == n:
+            return cached[2]
+        dtype = np.uint8 if n <= 254 else (np.uint16 if n <= 65534 else np.int32)
+        grid = np.zeros(label_img.shape, dtype=dtype)
+        if np.issubdtype(label_img.dtype, np.floating):
+            valid = np.isfinite(label_img)
+            if valid.any():
+                vals = label_img[valid].astype(np.int64)
+                in_range = (vals >= 0) & (vals < n)
+                if in_range.all():
+                    grid[valid] = (vals + 1).astype(dtype)
+                elif in_range.any():
+                    rows, cols = np.nonzero(valid)
+                    grid[rows[in_range], cols[in_range]] = (vals[in_range] + 1).astype(dtype)
+        else:
+            valid = (label_img >= 0) & (label_img < n)
+            if valid.any():
+                grid[valid] = (label_img[valid].astype(np.int64) + 1).astype(dtype)
+        self._seg_lut_cache = (label_img, n, grid)
+        return grid
+
     def _set_seg_image(self, color_for_cluster, dim=False, ignore_hidden=False):
         """Render the segmentation. ``color_for_cluster(cl)`` returns a hex color or
         None; clusters mapped to None are painted faint gray when ``dim`` else hidden.
         Hidden clusters (``self._seg_hidden``) are fully transparent unless
-        ``ignore_hidden``. Off-tissue pixels stay transparent."""
+        ``ignore_hidden``. Off-tissue and ``-1`` pixels stay transparent."""
         if self.seg is None:
             return
         hidden = set() if ignore_hidden else set(getattr(self, "_seg_hidden", ()))
-        label_img = self.seg.label_image                 # (h,w) float, NaN off-tissue
-        h, wd = label_img.shape
-        rgba = np.zeros((h, wd, 4), dtype=np.ubyte)
-        for cl in range(self.seg.n_clusters):
-            if cl in hidden:                             # hidden -> transparent
+        grid = self._seg_label_grid()
+        n = int(self.seg.n_clusters)
+        lut = np.zeros((n + 1, 4), dtype=np.ubyte)       # row 0 = transparent (off-tissue / -1)
+        for cl in range(n):
+            if cl in hidden:                             # hidden -> transparent (alpha 0)
                 continue
-            mask = (label_img == cl)
             hexc = color_for_cluster(cl)
             if hexc is None:
                 if dim:
-                    rgba[mask] = [70, 70, 70, 255]
+                    lut[cl + 1] = (70, 70, 70, 255)
             else:
                 c = QtGui.QColor(hexc)
-                rgba[mask] = [c.red(), c.green(), c.blue(), 255]
-        self.seg_img_item.setImage(rgba)
+                lut[cl + 1] = (c.red(), c.green(), c.blue(), 255)
+        self.seg_img_item.setImage(lut[grid])
 
     def _update_seg_legend(self, pairs, note=""):
         """Set the colour key under the image. ``pairs`` is [(hex, label), …]."""
@@ -507,22 +538,62 @@ class SegmentTabMixin:
         if self.seg is None:
             return
         prev_checked = set(self._checked_segments()) if keep_checked else set()
-        X = self.ds.feature_matrix(self.norm)
-        # Label columns off the feature matrix's OWN peaks, not self.peaks: the GUI peak
-        # list can drift from the matrix the segmentation was built on (e.g. a stats-derived
-        # feature list), which used to make mzs[j] index out of range (IndexError).
-        fpeaks = self.ds.feature_peaks
-        mzs = list(fpeaks) if fpeaks is not None else [p["mz"] for p in self.peaks]
+        labels = np.asarray(self.seg.labels, dtype=np.intp)
+        n_clusters = int(self.seg.n_clusters)
+        valid = (labels >= 0) & (labels < n_clusters)
+        pix = np.flatnonzero(valid)
+        lab_v = labels[pix]
+        counts = np.bincount(lab_v, minlength=n_clusters)
+
+        # Compute per-cluster feature means via a single sparse indicator matmul S @ F
+        # instead of allocating a full float64 normalized copy of the feature matrix and
+        # slicing per cluster. Handles deferred session restore (ds._feat is None)
+        # gracefully by preserving any saved signatures or showing a placeholder.
+        means_mat = None
+        mzs = None
+        if pix.size > 0 and self.ds is not None:
+            from scipy import sparse
+            if hasattr(self.ds, "_feat"):
+                feat = self.ds._feat
+                if feat is not None and feat.matrix.shape[1] > 0:
+                    F = feat.matrix
+                    nf = np.asarray(self.ds.norm_factors(self.norm), dtype=np.float64)
+                    dtype = np.float32 if F.dtype == np.float32 else np.float64
+                    w = (1.0 / nf[pix]).astype(dtype, copy=False)
+                    S = sparse.csr_matrix((w, (lab_v, pix)), shape=(n_clusters, len(labels)))
+                    sums = np.asarray(S @ F, dtype=np.float64)
+                    means_mat = sums / np.maximum(counts, 1)[:, None]
+                    fpeaks = self.ds.feature_peaks
+                    mzs = list(fpeaks) if fpeaks is not None else [p["mz"] for p in self.peaks]
+            else:
+                try:
+                    X = self.ds.feature_matrix(self.norm)
+                except RuntimeError:
+                    X = None
+                if X is not None and X.shape[1] > 0:
+                    dtype = np.float32 if X.dtype == np.float32 else np.float64
+                    w = np.ones(pix.size, dtype=dtype)
+                    S = sparse.csr_matrix((w, (lab_v, pix)), shape=(n_clusters, len(labels)))
+                    sums = np.asarray(S @ X, dtype=np.float64)
+                    means_mat = sums / np.maximum(counts, 1)[:, None]
+                    fpeaks = getattr(self.ds, "feature_peaks", None)
+                    mzs = list(fpeaks) if fpeaks is not None else [p["mz"] for p in self.peaks]
+
         lin = getattr(self, "_seg_lineage", {})
+        prev_sig = getattr(self, "_seg_sig", {})
         rows = []
-        for cl in range(self.seg.n_clusters):
-            m = self.seg.mask(cl)
-            if not m.any():
+        for cl in range(n_clusters):
+            npx = int(counts[cl])
+            if npx == 0:
                 continue                                  # a fully-reassigned id: skip
-            means = X[m].mean(0)
-            order = np.argsort(-means)[:3]
-            top = ", ".join(self.annotate(mzs[j]) or f"m/z {mzs[j]:.3f}" for j in order)
-            rows.append((cl, int(m.sum()), top))
+            if means_mat is not None and mzs:
+                means = means_mat[cl]
+                order = np.argsort(-means)[:3]
+                top = ", ".join(self.annotate(mzs[j]) or f"m/z {mzs[j]:.3f}" for j in order)
+            else:
+                prev = prev_sig.get(cl)
+                top = prev[1] if (prev and prev[1]) else "—"
+            rows.append((cl, npx, top))
         rows.sort(key=lambda row: lin.get(row[0], str(row[0])))
         # cache per-cluster signatures so hovering a blob can show them without the table
         self._seg_sig = {cl: (npx, top) for cl, npx, top in rows}
@@ -1304,25 +1375,40 @@ class SegmentTabMixin:
         if item is None or self.ds is None:
             return
         self._overlay_ris = list(ris)        # remembered so a rotate can re-render the same footprints
-        h, w = self.ds.height, self.ds.width
-        rgba = np.zeros((h, w, 4), dtype=np.ubyte)
-        drew = False
+        n_pix = int(self.ds.n_pixels)
+        idx_dtype = np.uint8 if len(ris) <= 255 else (np.uint16 if len(ris) <= 65535 else np.int32)
+        pix_idx = np.zeros(n_pix, dtype=idx_dtype)
+        lut_colors = [(0, 0, 0, 0)]
         for ri in ris:
             rg = self.regions[ri]
             if not self._region_on_active_slide(rg):      # never paint another slide's region
                 continue
             m = self._region_pixel_mask(rg)
-            if m is None or not m.any():
+            if m is None:
                 continue
-            on = self.ds.to_image(m.astype(float), fill=0.0) > 0.5
+            m_bool = np.asarray(m, dtype=bool)
+            if not m_bool.any():
+                continue
             col = QtGui.QColor(rg["color"])
-            rgba[on, 0], rgba[on, 1], rgba[on, 2], rgba[on, 3] = col.red(), col.green(), col.blue(), 120
-            drew = True
-        if drew:
-            item.setImage(rgba)
-            item.show()
-        else:
+            slot = len(lut_colors)
+            lut_colors.append((col.red(), col.green(), col.blue(), 120))
+            pix_idx[m_bool] = slot                        # later regions overwrite earlier ones
+        if len(lut_colors) == 1:
             item.hide()
+            return
+        lut = np.asarray(lut_colors, dtype=np.ubyte)
+        h, w = self.ds.height, self.ds.width
+        rgba = np.zeros((h, w, 4), dtype=np.ubyte)
+        nz = pix_idx > 0
+        if hasattr(self.ds, "_pixel_rows_cols"):
+            rows, cols = self.ds._pixel_rows_cols()
+            rgba[rows[nz], cols[nz]] = lut[pix_idx[nz]]
+        else:
+            img = self.ds.to_image(pix_idx.astype(float), fill=0.0)
+            valid = np.isfinite(img) & (img > 0)
+            rgba[valid] = lut[img[valid].astype(np.intp)]
+        item.setImage(rgba)
+        item.show()
 
     def _hide_region_overlay(self):
         self._overlay_ris = []
@@ -1622,16 +1708,29 @@ class SegmentTabMixin:
         HCA tree (tree branch colours == seg-map cluster colours) rather than flat amber."""
         if self.seg is None or self.ds is None:
             return
-        base = self.seg.label_image                       # (h,w) float, NaN off-tissue
-        h, wd = base.shape
-        rgba = np.zeros((h, wd, 4), dtype=np.ubyte)
-        rgba[np.isfinite(base)] = [70, 70, 70, 255]       # dim context
-        sel2d = self.ds.to_image(np.asarray(mask, dtype=float), fill=0.0) > 0.5
+        grid = self._seg_label_grid()
+        n = int(self.seg.n_clusters)
+        dim_lut = np.zeros((n + 1, 4), dtype=np.ubyte)
+        if n > 0:
+            dim_lut[1:] = (70, 70, 70, 255)               # dim context; 0 stays transparent
+        rgba = dim_lut[grid]
+        m_bool = np.asarray(mask, dtype=bool)
+        if hasattr(self.ds, "_pixel_rows_cols"):
+            rows, cols = self.ds._pixel_rows_cols()
+            sel_r, sel_c = rows[m_bool], cols[m_bool]
+        else:
+            sel2d = self.ds.to_image(m_bool.astype(float), fill=0.0) > 0.5
+            sel_r, sel_c = np.nonzero(sel2d)
         if by_cluster:
-            cls = np.unique(base[sel2d & np.isfinite(base)]).astype(int)
-            for cl in cls:
-                c = QtGui.QColor(self._seg_color(int(cl)))
-                rgba[sel2d & (base == cl)] = [c.red(), c.green(), c.blue(), 255]
+            sel_g = grid[sel_r, sel_c]
+            present = sel_g > 0
+            cls = (np.unique(sel_g[present]).astype(int) - 1) if present.any() else np.empty(0, dtype=int)
+            if present.any():
+                lut = np.zeros((n + 1, 4), dtype=np.ubyte)
+                for cl in cls:
+                    c = QtGui.QColor(self._seg_color(int(cl)))
+                    lut[cl + 1] = (c.red(), c.green(), c.blue(), 255)
+                rgba[sel_r[present], sel_c[present]] = lut[sel_g[present]]
             self.seg_img_item.setImage(rgba)
             lin = getattr(self, "_seg_lineage", {})
             pairs = [(self._seg_color(int(cl)), lin.get(int(cl), str(int(cl))))
@@ -1639,7 +1738,8 @@ class SegmentTabMixin:
             self._update_seg_legend(pairs or [(color, label)], note)
             return
         c = QtGui.QColor(color)
-        rgba[sel2d] = [c.red(), c.green(), c.blue(), 255]
+        if sel_r.size:
+            rgba[sel_r, sel_c] = (c.red(), c.green(), c.blue(), 255)
         self.seg_img_item.setImage(rgba)
         self._update_seg_legend([(color, label)], note)
 
@@ -1841,7 +1941,7 @@ class SegmentTabMixin:
             for c in targets:
                 mask_c = labels0 == c
                 sub, _ = spatial.subcluster(ds, mzs, mask_c, k, tol_ppm=ppm, norm=norm,
-                                            metric=metric)
+                                            metric=metric, compute_silhouette=False)
                 if sub is None or int(sub.max()) < 1:    # too small / homogeneous to split
                     continue
                 idxs = np.flatnonzero(mask_c)

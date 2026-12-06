@@ -19,6 +19,41 @@ from . import common, filedialogs
 
 LOGO_PATH = Path(__file__).resolve().parent / "assets" / "smile_msi_logo.png"
 
+_DATASET_SUFFIXES = frozenset({".imzml", ".csv", ".tsv", ".txt"})
+_SESSION_SUFFIXES = frozenset({".json"})
+
+
+def _classify_drop_path(path: str) -> tuple[str, str] | None:
+    """Map a dropped local file path to a launcher ``(kind, path)`` action, or ``None``."""
+    suf = Path(path).suffix.lower()
+    if suf in _DATASET_SUFFIXES:
+        return ("dataset", path)
+    if suf in _SESSION_SUFFIXES:
+        return ("session", path)
+    return None
+
+
+def _extract_drop_action(mime_data) -> tuple[str, str] | None:
+    """Return the first supported ``(kind, path)`` action from a drag/drop MIME payload."""
+    if mime_data is None or not mime_data.hasUrls():
+        return None
+    for url in mime_data.urls():
+        if url.isLocalFile():
+            action = _classify_drop_path(url.toLocalFile())
+            if action is not None:
+                return action
+    return None
+
+
+def _divider() -> QtWidgets.QFrame:
+    """Subtle horizontal rule separating launcher sections."""
+    line = QtWidgets.QFrame()
+    line.setFrameShape(QtWidgets.QFrame.HLine)
+    line.setFrameShadow(QtWidgets.QFrame.Plain)
+    line.setFixedHeight(1)
+    line.setStyleSheet("background-color: palette(mid); border: none;")
+    return line
+
 
 def _relative_time(mtime) -> str:
     try:
@@ -36,11 +71,15 @@ class StartupDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle("SMILE MSI")
         self.setModal(True)
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(560)
+        self.setAcceptDrops(True)
         self.result_action = ("fresh", None)   # (kind, payload): fresh | dataset | session | demo
 
         v = QtWidgets.QVBoxLayout(self)
+        v.setContentsMargins(20, 20, 20, 18)
+        v.setSpacing(12)
 
+        # --- Hero header --- #
         pix = QtGui.QPixmap(str(LOGO_PATH)) if LOGO_PATH.exists() else QtGui.QPixmap()
         if not pix.isNull():
             logo = QtWidgets.QLabel()
@@ -48,17 +87,44 @@ class StartupDialog(QtWidgets.QDialog):
             logo.setPixmap(pix.scaledToWidth(440, QtCore.Qt.SmoothTransformation))
             v.addWidget(logo)
 
-        title = QtWidgets.QLabel(
-            "<div align='center'><b>Spatial Mass Imaging of Lipid Environments</b><br>"
-            "<span style='color:gray'>Open a sample to continue, or start fresh.</span></div>")
-        title.setTextFormat(QtCore.Qt.RichText)
+        hero = QtWidgets.QVBoxLayout()
+        hero.setContentsMargins(0, 0, 0, 2)
+        hero.setSpacing(4)
+        title = QtWidgets.QLabel("Spatial Mass Imaging of Lipid Environments")
+        tf = title.font()
+        tf.setBold(True)
+        tf.setPointSizeF(tf.pointSizeF() + 1.5)
+        title.setFont(tf)
         title.setAlignment(QtCore.Qt.AlignCenter)
-        v.addWidget(title)
+        hero.addWidget(title)
 
+        subtitle = QtWidgets.QLabel(
+            "Open a sample to continue, drop an .imzML / table / .json session here, or start fresh.")
+        subtitle.setStyleSheet(common.MUTED_QSS)
+        subtitle.setAlignment(QtCore.Qt.AlignCenter)
+        subtitle.setWordWrap(True)
+        hero.addWidget(subtitle)
+        v.addLayout(hero)
+
+        v.addWidget(_divider())
+
+        # --- Recent samples + instant filter --- #
         sessions = session.list_managed()
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("Filter recent samples…")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter_sessions)
+        self.search.installEventFilter(self)
+
         self.list = QtWidgets.QListWidget()
         self.list.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.list.setAlternatingRowColors(True)
+        self.list.setUniformItemSizes(True)
+        self.list.setSpacing(2)
         self.list.itemDoubleClicked.connect(self._open_selected)
+        self.list.currentItemChanged.connect(self._sync_open_button)
+        self.list.installEventFilter(self)
+
         for s in sessions:
             px = f"{s['n_pixels']:,} px" if s.get("n_pixels") else "—"
             it = QtWidgets.QListWidgetItem(
@@ -66,31 +132,59 @@ class StartupDialog(QtWidgets.QDialog):
                 f"{_relative_time(s['mtime'])}")
             it.setData(QtCore.Qt.UserRole, s["path"])
             self.list.addItem(it)
+
+        self._b_open = None
         if sessions:
             self.list.setCurrentRow(0)
-            v.addWidget(QtWidgets.QLabel("Recent samples"))
+            v.addWidget(self.search)
+            sec_lbl = QtWidgets.QLabel("Recent samples")
+            sf = sec_lbl.font()
+            sf.setBold(True)
+            sec_lbl.setFont(sf)
+            v.addWidget(sec_lbl)
             self.list.setToolTip(
                 "Your auto-saved per-sample sessions, newest first. Double-click a row "
-                "(or select it and press 'Open selected sample') to resume that analysis.")
+                "(or press Enter / 'Open selected sample') to resume that analysis.")
+            self.list.setMinimumHeight(140)
             v.addWidget(self.list, 1)
         else:
-            hint = QtWidgets.QLabel("No saved samples yet — open a dataset to begin.")
-            hint.setEnabled(False)
+            self.search.setVisible(False)
+            hint = QtWidgets.QLabel(
+                "No saved samples yet — open or drop a dataset (.imzML, CSV/TSV/TXT) to begin.")
+            hint.setStyleSheet(common.MUTED_QSS)
+            hint.setAlignment(QtCore.Qt.AlignCenter)
+            hint.setWordWrap(True)
+            hint.setContentsMargins(0, 10, 0, 10)
             v.addWidget(hint)
 
-        # When there are saved samples, "Open selected sample" below is the obvious next
-        # step (accent-styled). With none, a first-time user has no sample to resume, so
-        # make "Load demo" the standout start instead.
+        v.addWidget(_divider())
+
+        # --- Action hierarchy --- #
+        # When saved samples exist, "Open selected sample" is the primary CTA.
+        # Otherwise "Open dataset…" is the primary CTA, with calm secondary actions alongside.
+        if sessions:
+            self._b_open = common.primary_button(
+                "Open selected sample", self._open_selected, action="open")
+            self._b_open.setToolTip(
+                "Resume the sample highlighted in 'Recent samples' above (or double-click "
+                "it in the list).")
+            self._b_open.setDefault(True)
+            v.addWidget(self._b_open)
+
         row = QtWidgets.QHBoxLayout()
-        b_data = common.button("Open dataset…", self._open_dataset, icon="open")
+        row.setSpacing(8)
+        b_data = common.button(
+            "Open dataset…", self._open_dataset, primary=not sessions, icon="open")
         b_data.setToolTip(
             "Import a new imaging dataset (.imzML, or a CSV/TSV/TXT peak table) and start "
             "a fresh session for it.")
+        if not sessions:
+            b_data.setDefault(True)
         b_sess = common.button("Open session file…", self._open_session_file, icon="open")
         b_sess.setToolTip(
             "Reopen a saved analysis from a session .json file — regions, features, "
             "segmentation and report come back exactly as you left them.")
-        b_demo = common.button("Load demo", self._load_demo, primary=not sessions, icon="open")
+        b_demo = common.button("Load demo", self._load_demo, icon="open")
         b_demo.setToolTip(
             "Load the bundled demo dataset to explore SMILE MSI without importing your "
             "own data.")
@@ -103,19 +197,14 @@ class StartupDialog(QtWidgets.QDialog):
         row.addWidget(b_fresh)
         v.addLayout(row)
 
-        if sessions:
-            b_open = common.primary_button("Open selected sample", self._open_selected, action="open")
-            b_open.setToolTip(
-                "Resume the sample highlighted in 'Recent samples' above (or double-click "
-                "it in the list).")
-            b_open.setDefault(True)
-            v.addWidget(b_open)
+        v.addWidget(_divider())
 
-        # footer: running version + an unobtrusive manual update check (Help menu mirror)
+        # --- Footer: version + unobtrusive update check --- #
         from .. import __version__
         foot = QtWidgets.QHBoxLayout()
+        foot.setSpacing(8)
         ver = QtWidgets.QLabel(f"SMILE MSI v{__version__}")
-        ver.setEnabled(False)
+        ver.setStyleSheet(common.MUTED_QSS)
         foot.addWidget(ver)
         foot.addStretch(1)
         b_upd = QtWidgets.QPushButton("Check for updates…")
@@ -125,6 +214,80 @@ class StartupDialog(QtWidgets.QDialog):
         foot.addWidget(b_upd)
         v.addLayout(foot)
 
+    def _filter_sessions(self, text: str):
+        tokens = text.strip().lower().split()
+        first_visible = -1
+        for i in range(self.list.count()):
+            it = self.list.item(i)
+            haystack = f"{it.text()} {it.data(QtCore.Qt.UserRole) or ''}".lower()
+            match = all(tok in haystack for tok in tokens)
+            it.setHidden(not match)
+            if match and first_visible < 0:
+                first_visible = i
+        cur = self.list.currentItem()
+        if cur is None or cur.isHidden():
+            self.list.setCurrentRow(first_visible)
+        self._sync_open_button()
+
+    def _sync_open_button(self, *_):
+        if self._b_open is None:
+            return
+        cur = self.list.currentItem()
+        self._b_open.setEnabled(cur is not None and not cur.isHidden())
+
+    def _move_selection(self, delta: int):
+        visible = [i for i in range(self.list.count()) if not self.list.item(i).isHidden()]
+        if not visible:
+            return
+        cur = self.list.currentRow()
+        if cur in visible:
+            idx = visible.index(cur)
+            new_idx = max(0, min(len(visible) - 1, idx + delta))
+            target = visible[new_idx]
+        else:
+            target = visible[0] if delta >= 0 else visible[-1]
+        self.list.setCurrentRow(target)
+
+    def eventFilter(self, obj, ev):          # noqa: N802 (Qt API)
+        if ev.type() == QtCore.QEvent.KeyPress:
+            key = ev.key()
+            if obj is self.search:
+                if key == QtCore.Qt.Key_Down:
+                    self._move_selection(1)
+                    return True
+                if key == QtCore.Qt.Key_Up:
+                    self._move_selection(-1)
+                    return True
+                if key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+                    self._open_selected()
+                    return True
+            elif obj is self.list:
+                if key in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
+                    self._open_selected()
+                    return True
+        return super().eventFilter(obj, ev)
+
+    def dragEnterEvent(self, event):         # noqa: N802 (Qt API)
+        if _extract_drop_action(event.mimeData()) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):          # noqa: N802 (Qt API)
+        if _extract_drop_action(event.mimeData()) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):              # noqa: N802 (Qt API)
+        action = _extract_drop_action(event.mimeData())
+        if action is not None:
+            event.acceptProposedAction()
+            self.result_action = action
+            self.accept()
+        else:
+            event.ignore()
+
     def _check_for_updates(self):
         from .. import __version__
         from . import update_check
@@ -133,7 +296,7 @@ class StartupDialog(QtWidgets.QDialog):
     # --- each action records the choice, then closes the dialog --- #
     def _open_selected(self, *_):
         it = self.list.currentItem()
-        if it is None:
+        if it is None or it.isHidden():
             return
         self.result_action = ("session", it.data(QtCore.Qt.UserRole))
         self.accept()

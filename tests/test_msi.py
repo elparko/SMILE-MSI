@@ -558,7 +558,7 @@ def test_to_ram_budget_guard():
 
 def test_to_ram_holds_raw_so_preprocessing_stays_correct():
     """to_ram snapshots RAW spectra; a preprocessing transform applied afterwards is still
-    honored (the dense fast-path disables, streaming from RAM applies the transform),
+    honored (cached in a separate preprocessed dense matrix, leaving store.matrix raw),
     matching the lazy path."""
     from smile_msi.msi import MemoryStore
 
@@ -571,8 +571,11 @@ def test_to_ram_holds_raw_so_preprocessing_stays_correct():
 
     ram = MSIDataset(MemoryStore(coords, [axis] * len(ints), ints))
     ram.to_ram()
+    raw_copy = ram.store.matrix.copy()
     ram.set_preprocessing(T)                              # transform set AFTER the snapshot
-    assert ram._dense() is None                           # transforms disable the dense fast-path
+    pp_dense = ram._dense()
+    assert pp_dense is not None and pp_dense is not ram.store.matrix
+    assert np.array_equal(ram.store.matrix, raw_copy)     # raw snapshot stays untouched
     ram.prime()
     assert np.allclose(ref._mean[1], ram._mean[1], rtol=1e-4, atol=1e-3)
 

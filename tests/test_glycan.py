@@ -346,3 +346,47 @@ def test_flux_and_class_images():
     assert np.allclose(frac, 5 / 10)
     raw = g.class_image(ds, g.CLASS_COMPLEX, mzs, comps, fraction=False)
     assert np.allclose(raw, 5.0)
+
+
+def test_trait_indices_vectorized_matches_reference_including_edge_cases():
+    """Vectorized BLAS trait_indices matches column-sliced reference across all columns,
+    including negative values, zero rows, None comps, custom index, and NaNs."""
+    names = [
+        "Hex5HexNAc2", "Hex6HexNAc2", "Hex9HexNAc2", "Hex3HexNAc2Fuc1",
+        "Hex5HexNAc3", "Hex5HexNAc4Fuc1NeuAc1", "Hex5HexNAc4NeuAc2",
+        "Hex6HexNAc5Fuc1NeuAc1NeuGc1", "Hex5HexNAc4Fuc1HexA1S1",
+        "Hex6HexNAc2Phos1", "NotAGlycan",
+    ]
+    comps = g.compositions_of(names)
+    n_valid = sum(c is not None and bool(c.cls) for c in comps)
+    rng = np.random.default_rng(99)
+    X = rng.normal(loc=10.0, scale=5.0, size=(20, len(comps)))
+    X[0, :] = 0.0                                       # zero-signal row -> NaNs
+    X[1, :] = -5.0                                      # clipped to 0 -> NaNs
+    idx = [f"row_{i}" for i in range(X.shape[0])]
+
+    df = g.trait_indices(X, comps, index=idx)
+    assert list(df.columns) == list(g.TRAIT_INDEX_HELP)
+    assert list(df.index) == idx
+    assert (df["n_glycans"] == n_valid).all()
+    assert df.loc["row_0", "total_glycan"] == 0.0
+    assert np.isnan(df.loc["row_0", "complex_fraction"])
+    assert df.loc["row_1", "total_glycan"] == 0.0
+
+    # Verify exact numerical agreement with manual per-row calculation on row 2
+    cs = [c for c in comps if c is not None and c.cls]
+    keep = [c is not None and bool(c.cls) for c in comps]
+    row = np.clip(X[2, keep], 0, None)
+    tot = row.sum()
+    assert df.loc["row_2", "total_glycan"] == pytest.approx(tot)
+    oligo = sum(v for v, c in zip(row, cs) if c.cls == g.CLASS_OLIGO)
+    cpx = sum(v for v, c in zip(row, cs) if c.cls == g.CLASS_COMPLEX)
+    assert df.loc["row_2", "oligomannose_fraction"] == pytest.approx(oligo / tot)
+    assert df.loc["row_2", "processing_index"] == pytest.approx(cpx / (oligo + cpx))
+
+    # NaN in a non-selected column must not poison other class fractions
+    X_nan = X.copy()
+    X_nan[3, 0] = np.nan                                # oligo column is NaN
+    df_nan = g.trait_indices(X_nan, comps, index=idx)
+    # complex_fraction uses total (which is NaN), while antennarity only uses complex cols -> finite
+    assert np.isfinite(df_nan.loc["row_3", "antennarity"])

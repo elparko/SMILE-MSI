@@ -262,7 +262,8 @@ def pooled_embedding(samples, targets, loader, *, method: str = "umap",
                      random_state: int = 0, progress=None, metric: str = "euclidean",
                      n_neighbors: int = 15, min_dist: float = 0.1,
                      keep_features: bool = False,
-                     keep_geometry: bool = False) -> PooledEmbedding:
+                     keep_geometry: bool = False,
+                     deterministic: bool = True) -> PooledEmbedding:
     """Pool pixels from many samples on a shared feature axis and run **one** 2-D embedding.
 
     For each entry of ``samples``, ``loader(sample)`` must return ``(ds, pixel_index)`` —
@@ -453,7 +454,8 @@ def pooled_embedding(samples, targets, loader, *, method: str = "umap",
     if not standardize_per_sample:           # otherwise each block is already standardized
         Xall = StandardScaler().fit_transform(Xall)
     coords, used = _reduce_2d(Xall, method, random_state, metric=metric,
-                              n_neighbors=n_neighbors, min_dist=min_dist)
+                              n_neighbors=n_neighbors, min_dist=min_dist,
+                              deterministic=deterministic)
     if progress is not None:
         progress(total, total)
     features = np.vstack(raw_blocks) if raw_blocks else None
@@ -574,7 +576,8 @@ def pooled_region_embedding(samples, targets, loader, regions_of, *, unit: str =
                             log1p: bool = True, standardize_per_sample: bool = True,
                             min_pixels: int = 3, random_state: int = 0, progress=None,
                             metric: str = "euclidean", n_neighbors: int = 15,
-                            min_dist: float = 0.1) -> RegionEmbedding:
+                            min_dist: float = 0.1,
+                            deterministic: bool = True) -> RegionEmbedding:
     """Embed **one point per region** (``unit='region'``) or **per connected region
     instance** (``unit='instance'``) pooled across many samples — the FTU-instance-level
     analogue of :func:`pooled_embedding` (which embeds pixels).
@@ -679,7 +682,8 @@ def pooled_region_embedding(samples, targets, loader, regions_of, *, unit: str =
         raise ValueError(f"Need at least two region points to embed; got {Xall.shape[0]}.")
     Xall = StandardScaler().fit_transform(Xall)
     coords, used = _reduce_2d(Xall, method, random_state, metric=metric,
-                              n_neighbors=n_neighbors, min_dist=min_dist)
+                              n_neighbors=n_neighbors, min_dist=min_dist,
+                              deterministic=deterministic)
     if progress is not None:
         progress(total, total)
     return RegionEmbedding(used.upper(), coords, np.asarray(regions, dtype=object),
@@ -932,7 +936,8 @@ def _spatial_smooth_scores(ds, scores, sigma, weights):
 def spatial_segment(ds, peaks, n_clusters=6, tol_ppm: float = DEFAULT_TOL_PPM, norm: str = "tic",
                     spatial_sigma: float = 1.0, n_components: int = 10, log1p: bool = True,
                     random_state: int = 0, k_range=range(2, 9),
-                    weights: str = "gaussian", mask=None) -> spatial.Segmentation:
+                    weights: str = "gaussian", mask=None,
+                    compute_silhouette: bool = True) -> spatial.Segmentation:
     """Spatially-aware segmentation: PCA-project the features, smooth the scores over
     each pixel's neighbourhood (radius ``spatial_sigma``), then k-means — coherent
     regions instead of speckle. ``weights`` selects the spatial kernel, matching
@@ -966,7 +971,8 @@ def spatial_segment(ds, peaks, n_clusters=6, tol_ppm: float = DEFAULT_TOL_PPM, n
     else:
         k = int(min(n_clusters, sub.shape[0]))
         labels = spatial._cluster(sub, k, random_state)
-        sil = spatial._silhouette(sub, labels)
+        sil = (spatial._silhouette(sub, labels, sample=4000, random_state=random_state)
+               if compute_silhouette else float("nan"))
     return spatial._seg_result(ds, peaks, labels, m, k,
                                float(pca.explained_variance_ratio_.sum()), sil)
 
@@ -974,6 +980,63 @@ def spatial_segment(ds, peaks, n_clusters=6, tol_ppm: float = DEFAULT_TOL_PPM, n
 # --------------------------------------------------------------------------- #
 # spatialDGMM — per-ion spatially-aware Gaussian mixture segmentation
 # --------------------------------------------------------------------------- #
+def _dgmm_smooth_prep(ds, sigma: float):
+    """Precompute the tissue grid coordinates and Gaussian normalization denominator
+    once for :func:`spatial_dgmm` / :func:`segmentation_test`."""
+    if sigma <= 0:
+        return None
+    from scipy.ndimage import gaussian_filter
+
+    rows, cols = ds._pixel_rows_cols()
+    H, W = int(ds.height), int(ds.width)
+    valid = np.zeros((H, W), dtype=float)
+    valid[rows, cols] = 1.0
+    wn = gaussian_filter(valid, sigma)
+    inv_wn = np.where(wn > 0, 1.0 / np.where(wn > 0, wn, 1.0), 0.0)
+    return rows, cols, H, W, inv_wn
+
+
+def _spatial_dgmm_from_vector(x: np.ndarray, k: int, sigma: float, beta: float,
+                              n_iter: int, anneal: bool, smooth_prep):
+    n = len(x)
+    k = int(max(2, min(k, n)))
+    if x.std() <= 0:                                   # flat ion -> single class
+        return np.zeros(n, dtype=int), np.array([float(x.mean())])
+    mu = np.quantile(x, np.linspace(0.1, 0.9, k))
+    var = np.full(k, max(float(np.var(x)), 1e-6))
+    R = np.zeros((n, k), dtype=float)
+    R[np.arange(n), np.argmin(np.abs(x[:, None] - mu[None, :]), axis=1)] = 1.0
+    if smooth_prep is not None:
+        from scipy.ndimage import gaussian_filter
+        rows, cols, H, W, inv_wn = smooth_prep
+        cube = np.zeros((H, W, k), dtype=float)
+        prior = np.empty((n, k), dtype=float)
+    for it in range(n_iter):
+        like = np.exp(-0.5 * (x[:, None] - mu[None, :]) ** 2 / var[None, :]) \
+            / np.sqrt(2 * np.pi * var[None, :])
+        if smooth_prep is not None:
+            cube[rows, cols, :] = R
+            for c in range(k):
+                sm = gaussian_filter(cube[:, :, c], sigma) * inv_wn
+                prior[:, c] = sm[rows, cols]
+            prior_c = np.clip(prior, 1e-9, None)
+        else:
+            prior_c = np.clip(R, 1e-9, None)
+        post = like * prior_c ** beta
+        if anneal:                                     # cool temperature 2 -> 1
+            T = 1.0 + 1.0 * (1.0 - it / max(1, n_iter - 1))
+            post = post ** (1.0 / T)
+        Z = post.sum(1, keepdims=True)
+        Z[Z <= 0] = 1.0
+        R = post / Z
+        Nk = R.sum(0) + 1e-9
+        mu = (R * x[:, None]).sum(0) / Nk
+        var = (R * (x[:, None] - mu[None, :]) ** 2).sum(0) / Nk + 1e-6
+    order = np.argsort(mu)
+    labels = np.argmax(R[:, order], axis=1)
+    return labels.astype(int), mu[order]
+
+
 def spatial_dgmm(ds, mz, k: int = 3, tol_ppm: float = DEFAULT_TOL_PPM, norm: str = "tic",
                  sigma: float = 1.5, beta: float = 1.0, n_iter: int = 30,
                  anneal: bool = True, random_state: int = 0):
@@ -993,32 +1056,8 @@ def spatial_dgmm(ds, mz, k: int = 3, tol_ppm: float = DEFAULT_TOL_PPM, norm: str
     Sanjay-Gopal & Hebert (1998), doi:10.1109/83.704309.
     """
     x = np.asarray(ds.ion_vector(mz, tol_ppm=tol_ppm, norm=norm), float)
-    n = len(x)
-    k = int(max(2, min(k, n)))
-    if x.std() <= 0:                                   # flat ion -> single class
-        return np.zeros(n, dtype=int), np.array([float(x.mean())])
-    mu = np.quantile(x, np.linspace(0.1, 0.9, k))
-    var = np.full(k, max(float(np.var(x)), 1e-6))
-    R = np.zeros((n, k))
-    R[np.arange(n), np.argmin(np.abs(x[:, None] - mu[None, :]), axis=1)] = 1.0
-    for it in range(n_iter):
-        like = np.exp(-0.5 * (x[:, None] - mu[None, :]) ** 2 / var[None, :]) \
-            / np.sqrt(2 * np.pi * var[None, :])
-        prior = _spatial_smooth_scores(ds, R, sigma, "gaussian") if sigma > 0 else R
-        prior = np.clip(prior, 1e-9, None)
-        post = like * prior ** beta
-        if anneal:                                     # cool temperature 2 -> 1
-            T = 1.0 + 1.0 * (1.0 - it / max(1, n_iter - 1))
-            post = post ** (1.0 / T)
-        Z = post.sum(1, keepdims=True)
-        Z[Z <= 0] = 1.0
-        R = post / Z
-        Nk = R.sum(0) + 1e-9
-        mu = (R * x[:, None]).sum(0) / Nk
-        var = (R * (x[:, None] - mu[None, :]) ** 2).sum(0) / Nk + 1e-6
-    order = np.argsort(mu)
-    labels = np.argmax(R[:, order], axis=1)
-    return labels.astype(int), mu[order]
+    smooth_prep = _dgmm_smooth_prep(ds, sigma)
+    return _spatial_dgmm_from_vector(x, k, sigma, beta, n_iter, anneal, smooth_prep)
 
 
 def segmentation_test(ds, peaks, groups, samples, k: int = 3, tol_ppm: float = DEFAULT_TOL_PPM,
@@ -1037,6 +1076,8 @@ def segmentation_test(ds, peaks, groups, samples, k: int = 3, tol_ppm: float = D
     p_value, q_value, n_a, n_b`` sorted by ascending p. ``df.attrs['groups']`` records
     the two group labels (AUC > 0.5 ⇒ higher in the second).
     """
+    from concurrent.futures import ThreadPoolExecutor
+    import os
     import pandas as pd
 
     groups = np.asarray(groups)
@@ -1059,18 +1100,37 @@ def segmentation_test(ds, peaks, groups, samples, k: int = 3, tol_ppm: float = D
     a_ids = [s for s, g in samp_group.items() if g == ga]
     b_ids = [s for s, g in samp_group.items() if g == gb]
 
-    rows = []
-    for mz in peaks:
-        x = np.asarray(ds.ion_vector(mz, tol_ppm=tol_ppm, norm=norm), float)
-        labels, means = spatial_dgmm(ds, mz, k=k, tol_ppm=tol_ppm, norm=norm, **dgmm_kw)
+    # Pre-build per-sample pixel masks once
+    a_masks = [sel for sid in a_ids if (sel := (samples == sid)).any()]
+    b_masks = [sel for sid in b_ids if (sel := (samples == sid)).any()]
+
+    # Extract all peak vectors once via ensure_features (fallback for lightweight doubles)
+    if peaks.size == 0:
+        X = np.empty((samples.shape[0], 0), dtype=float)
+    elif hasattr(ds, "ensure_features") and hasattr(ds, "feature_matrix"):
+        ds.ensure_features(peaks, tol_ppm=tol_ppm)
+        X = np.asarray(ds.feature_matrix(norm), dtype=float)
+    else:
+        X = np.column_stack([
+            np.asarray(ds.ion_vector(float(mz), tol_ppm=tol_ppm, norm=norm), float)
+            for mz in peaks
+        ])
+
+    sigma = float(dgmm_kw.get("sigma", 1.5))
+    beta = float(dgmm_kw.get("beta", 1.0))
+    n_iter = int(dgmm_kw.get("n_iter", 30))
+    anneal = bool(dgmm_kw.get("anneal", True))
+    smooth_prep = _dgmm_smooth_prep(ds, sigma)
+
+    def _run_ion(j: int):
+        mz = float(peaks[j])
+        x = X[:, j]
+        labels, _ = _spatial_dgmm_from_vector(x, k, sigma, beta, n_iter, anneal, smooth_prep)
         top = labels.max()
 
-        def summ(ids):
+        def summ(masks):
             out = []
-            for sid in ids:
-                sel = samples == sid
-                if not sel.any():
-                    continue
+            for sel in masks:
                 if summary == "frac_top":
                     out.append(float((labels[sel] == top).mean()))
                 else:
@@ -1078,12 +1138,20 @@ def segmentation_test(ds, peaks, groups, samples, k: int = 3, tol_ppm: float = D
                     out.append(float(x[hot].mean()) if hot.any() else 0.0)
             return np.asarray(out, float)
 
-        sa, sb = summ(a_ids), summ(b_ids)
+        sa, sb = summ(a_masks), summ(b_masks)
         if len(sa) and len(sb):
             auc, p = spatial._auc_mwu(sa.reshape(-1, 1), sb.reshape(-1, 1))
-            rows.append((float(mz), float(auc[0]), float(p[0]), len(sa), len(sb)))
-        else:
-            rows.append((float(mz), np.nan, 1.0, len(sa), len(sb)))
+            return (mz, float(auc[0]), float(p[0]), len(sa), len(sb))
+        return (mz, np.nan, 1.0, len(sa), len(sb))
+
+    n_ions = int(peaks.size)
+    max_workers = min(n_ions, max(1, os.cpu_count() or 1))
+    if max_workers > 1 and n_ions > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            rows = list(ex.map(_run_ion, range(n_ions)))
+    else:
+        rows = [_run_ion(j) for j in range(n_ions)]
+
     df = pd.DataFrame(rows, columns=["mz", "statistic", "p_value", "n_a", "n_b"])
     df["q_value"] = spatial._bh_fdr(df["p_value"].to_numpy())
     df = df.sort_values("p_value").reset_index(drop=True)

@@ -43,13 +43,16 @@ class LoadingWindow(QtWidgets.QDialog):
         card = QtWidgets.QFrame(self)
         card.setObjectName("loadCard")
         card.setStyleSheet(
-            "#loadCard{background:palette(window);"
-            "border:1px solid palette(mid);border-radius:12px;}"
+            "#loadCard{"
+            "background-color:palette(window);"
+            "border:1px solid palette(mid);"
+            "border-radius:12px;"
+            "}"
         )
         shadow = QtWidgets.QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(34)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QtGui.QColor(0, 0, 0, 110))
+        shadow.setBlurRadius(38)
+        shadow.setOffset(0, 8)
+        shadow.setColor(QtGui.QColor(0, 0, 0, 120))
         card.setGraphicsEffect(shadow)
 
         outer = QtWidgets.QVBoxLayout(self)
@@ -58,13 +61,13 @@ class LoadingWindow(QtWidgets.QDialog):
         outer.addWidget(card)
 
         lay = QtWidgets.QVBoxLayout(card)
-        lay.setContentsMargins(26, 22, 26, 20)
-        lay.setSpacing(8)
+        lay.setContentsMargins(28, 24, 28, 22)
+        lay.setSpacing(10)
 
         title_lbl = QtWidgets.QLabel(title)
         f = title_lbl.font()
         f.setPointSize(f.pointSize() + 3)
-        f.setBold(True)
+        f.setWeight(QtGui.QFont.Weight.DemiBold)
         title_lbl.setFont(f)
         lay.addWidget(title_lbl)
 
@@ -81,13 +84,14 @@ class LoadingWindow(QtWidgets.QDialog):
         self._stage_rows = {}
         if self._stage_order:
             stage_box = QtWidgets.QVBoxLayout()
-            stage_box.setSpacing(3)
-            stage_box.setContentsMargins(0, 4, 0, 2)
+            stage_box.setSpacing(5)
+            stage_box.setContentsMargins(0, 4, 0, 4)
             for sname in self._stage_order:
                 row = QtWidgets.QHBoxLayout()
                 row.setSpacing(8)
                 icon = QtWidgets.QLabel("○")
                 icon.setFixedWidth(14)
+                icon.setAlignment(QtCore.Qt.AlignCenter)
                 icon.setStyleSheet(MUTED_QSS)
                 text = QtWidgets.QLabel(sname)
                 text.setStyleSheet(MUTED_QSS)
@@ -103,13 +107,14 @@ class LoadingWindow(QtWidgets.QDialog):
         self._bar.setTextVisible(False)
         self._bar.setFixedHeight(6)
         self._bar.setStyleSheet(
-            "QProgressBar{background:palette(midlight);border:none;border-radius:3px;}"
-            f"QProgressBar::chunk{{background:{ACCENT};border-radius:3px;}}"
+            "QProgressBar{background-color:palette(midlight);border:none;border-radius:3px;}"
+            f"QProgressBar::chunk{{background-color:{ACCENT};border-radius:3px;}}"
         )
         lay.addWidget(self._bar)
 
         if cancelable:
             row = QtWidgets.QHBoxLayout()
+            row.setContentsMargins(0, 4, 0, 0)
             row.addStretch(1)
             self._cancel_btn = QtWidgets.QPushButton("Cancel")
             self._cancel_btn.clicked.connect(self._on_cancel_clicked)

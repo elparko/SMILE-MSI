@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import numpy as np
@@ -429,6 +430,109 @@ def _draw_footer_band(fig, frac, style):
     return bax
 
 
+_SIDE_SPECTRUM_CACHE: OrderedDict[tuple[int, int], tuple] = OrderedDict()
+_SIDE_SPECTRUM_CACHE_MAX = 8
+_SIDE_SPECTRUM_MAX_BINS = 1200
+
+
+def _spectrum_sig(raw_x, raw_y):
+    """Lightweight fingerprint for detecting in-place mutation of cached spectrum arrays."""
+    try:
+        nx = len(raw_x)
+        ny = len(raw_y)
+    except TypeError:
+        return None
+    if nx == 0 or ny == 0:
+        return (nx, ny)
+    return (nx, ny, float(raw_x[0]), float(raw_x[-1]), float(raw_y[0]), float(raw_y[-1]))
+
+
+def _downsample_spectrum(axis: np.ndarray, spec: np.ndarray,
+                         max_bins: int = _SIDE_SPECTRUM_MAX_BINS) -> tuple[np.ndarray, np.ndarray]:
+    """Peak-preserving min/max envelope downsampling for small side-panel spectra.
+
+    Preserves every peak apex and baseline valley while capping plotted vertices to
+    ``<= 2 * max_bins`` so gallery exports don't rasterize 100k+ segments per panel.
+    """
+    n = axis.size
+    if n <= max_bins * 2 or not (np.isfinite(axis).all() and np.isfinite(spec).all()):
+        return axis, spec
+    step = max(2, (n + max_bins - 1) // max_bins)
+    n_bins = n // step
+    usable = n_bins * step
+    y2 = spec[:usable].reshape(n_bins, step)
+    imin = np.argmin(y2, axis=1)
+    imax = np.argmax(y2, axis=1)
+    base = np.arange(n_bins, dtype=np.intp) * step
+    lo_i = base + np.minimum(imin, imax)
+    hi_i = base + np.maximum(imin, imax)
+    idx = np.empty(n_bins * 2, dtype=np.intp)
+    idx[0::2] = lo_i
+    idx[1::2] = hi_i
+    if usable < n:
+        rem_y = spec[usable:]
+        r_min = usable + int(np.argmin(rem_y))
+        r_max = usable + int(np.argmax(rem_y))
+        tail = np.array([min(r_min, r_max), max(r_min, r_max)], dtype=np.intp)
+        idx = np.concatenate([idx, tail])
+    return axis[idx], spec[idx]
+
+
+def _prepare_side_spectrum(mean_spectrum) -> dict:
+    """Cache clipped spectrum arrays, peak-preserving plot envelope, y-max, and m/z range
+    across gallery panels sharing the same dataset mean/skyline spectrum."""
+    raw_x, raw_y = mean_spectrum
+    key = (id(raw_x), id(raw_y))
+    sig = _spectrum_sig(raw_x, raw_y)
+    entry = _SIDE_SPECTRUM_CACHE.get(key)
+    if entry is not None:
+        cached_x, cached_y, cached_sig, data = entry
+        if cached_x is raw_x and cached_y is raw_y and cached_sig == sig:
+            _SIDE_SPECTRUM_CACHE.move_to_end(key)
+            return data
+
+    axis, spec = _clip_xy(raw_x, raw_y)
+    if axis.size and spec.size:
+        ymax = float(np.nanmax(spec))
+        full_xlim = (float(axis.min()), float(axis.max()))
+        sig_xlim = signal_mz_range(axis, spec) or full_xlim
+        is_sorted = bool(axis.size <= 1 or np.all(axis[:-1] <= axis[1:]))
+        plot_axis, plot_spec = _downsample_spectrum(axis, spec)
+    else:
+        ymax = 0.0
+        full_xlim = None
+        sig_xlim = None
+        is_sorted = True
+        plot_axis, plot_spec = axis, spec
+
+    data = {
+        "axis": axis,
+        "spec": spec,
+        "plot_axis": plot_axis,
+        "plot_spec": plot_spec,
+        "ymax": ymax,
+        "sig_xlim": sig_xlim,
+        "full_xlim": full_xlim,
+        "is_sorted": is_sorted,
+    }
+    _SIDE_SPECTRUM_CACHE[key] = (raw_x, raw_y, sig, data)
+    if len(_SIDE_SPECTRUM_CACHE) > _SIDE_SPECTRUM_CACHE_MAX:
+        _SIDE_SPECTRUM_CACHE.popitem(last=False)
+    return data
+
+
+def _nearest_mz_index(axis: np.ndarray, mz: float, is_sorted: bool) -> int:
+    """Index of the element in ``axis`` closest to ``mz`` (O(log N) when sorted)."""
+    if is_sorted and axis.size > 1:
+        pos = int(np.searchsorted(axis, mz))
+        if pos <= 0:
+            return 0
+        if pos >= axis.size:
+            return int(axis.size - 1)
+        return pos - 1 if abs(axis[pos - 1] - mz) <= abs(axis[pos] - mz) else pos
+    return int(np.argmin(np.abs(axis - mz)))
+
+
 def _add_side_panel(fig, *, x0, style, accent, title, subtitle, mean_spectrum, mz, legend,
                     width_in=7.0):
     """Render the right-hand margin panel: a heading, then either a mean **spectrum** (with
@@ -479,19 +583,22 @@ def _add_side_panel(fig, *, x0, style, accent, title, subtitle, mean_spectrum, m
 
     # ---- mean spectrum (the former "spectra overlay", now beside the image) ----
     if has_spec:
-        axis, spec = _clip_xy(*mean_spectrum)
+        sp_info = _prepare_side_spectrum(mean_spectrum)
+        axis, spec = sp_info["axis"], sp_info["spec"]
+        p_axis, p_spec = sp_info["plot_axis"], sp_info["plot_spec"]
         sax = fig.add_axes([sx0, cur - SPEC, sw, SPEC], zorder=16)
         sax.set_facecolor("none")
         if axis.size and spec.size:
-            sax.fill_between(axis, spec, color=accent, alpha=0.28, linewidth=0)
-            sax.plot(axis, spec, color=accent, linewidth=1.0)
+            sax.fill_between(p_axis, p_spec, color=accent, alpha=0.28, linewidth=0)
+            sax.plot(p_axis, p_spec, color=accent, linewidth=1.0)
             if mz is not None:
-                sax.axvline(float(mz), color=style.fg, linewidth=1.0, alpha=0.85)
-                j = int(np.argmin(np.abs(axis - float(mz))))
+                mz_f = float(mz)
+                sax.axvline(mz_f, color=style.fg, linewidth=1.0, alpha=0.85)
+                j = _nearest_mz_index(axis, mz_f, sp_info["is_sorted"])
                 sax.plot([axis[j]], [spec[j]], marker="o", markersize=4.5, color=style.fg,
                          markeredgecolor=accent, markeredgewidth=1.0, zorder=6)
-            sax.set_ylim(0, float(np.nanmax(spec)) * 1.20 + 1e-9)
-            lo, hi = signal_mz_range(axis, spec) or (float(axis.min()), float(axis.max()))
+            sax.set_ylim(0, sp_info["ymax"] * 1.20 + 1e-9)
+            lo, hi = sp_info["sig_xlim"]
             sax.set_xlim(lo, hi)
         sax.set_yticks([])
         sax.tick_params(axis="x", colors=style.fg_dim, labelsize=type_pt("tick", width_in),
@@ -2146,7 +2253,8 @@ def save_figure(fig, path, dpi=200, fmt=None, transparent=False):
     elif fmt in VECTOR_FORMATS:
         fig.savefig(path, format=fmt, transparent=transparent, **{k: v for k, v in save_kw.items() if k != "dpi"} | {"dpi": dpi})
     else:
-        fig.savefig(path, format="png", transparent=transparent, **save_kw)
+        fig.savefig(path, format="png", transparent=transparent,
+                    pil_kwargs={"compress_level": 1}, **save_kw)
     _close(fig)
     return path
 
@@ -2855,16 +2963,18 @@ def _embed_spectrum_strip(fig, rect, pk, style, acc):
     """The mean spectrum below a gallery image, on a normal labelled m/z axis with the
     active m/z marked. Reserves the rect's bottom for the x-axis ticks + label."""
     x0, y0, w, h = rect
-    axis, spec = _clip_xy(*pk["mean_spectrum"])
+    sp_info = _prepare_side_spectrum(pk["mean_spectrum"])
+    axis, spec = sp_info["axis"], sp_info["spec"]
+    p_axis, p_spec = sp_info["plot_axis"], sp_info["plot_spec"]
     sax = fig.add_axes([x0, y0 + h * 0.36, w, h * 0.64])   # bottom 36% holds the x labels
     sax.set_facecolor(style.page_bg)
     if axis.size and spec.size:
-        sax.fill_between(axis, spec, color=acc, alpha=0.18, linewidth=0)
-        sax.plot(axis, spec, color=acc, linewidth=0.9)
+        sax.fill_between(p_axis, p_spec, color=acc, alpha=0.18, linewidth=0)
+        sax.plot(p_axis, p_spec, color=acc, linewidth=0.9)
         if pk.get("mz") is not None:
             sax.axvline(float(pk["mz"]), color=style.page_fg, linewidth=0.9, alpha=0.7)
-        sax.set_ylim(0, float(np.nanmax(spec)) * 1.15 + 1e-9)
-        sax.set_xlim(float(axis.min()), float(axis.max()))
+        sax.set_ylim(0, sp_info["ymax"] * 1.15 + 1e-9)
+        sax.set_xlim(*sp_info["full_xlim"])
     sax.set_yticks([])
     sax.tick_params(axis="x", colors=style.page_fg, labelsize=7.0, length=2)
     sax.set_xlabel("m/z", color=style.page_fg, fontsize=7.5, labelpad=1)

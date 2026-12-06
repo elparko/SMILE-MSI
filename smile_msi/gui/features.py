@@ -633,6 +633,8 @@ class FeaturesTabMixin:
             self._feature_scopes[scope] = self.peaks
         if extract and self.ds is not None and peaks:
             self.ds.ensure_features([p["mz"] for p in peaks], tol_ppm=self.ppm, reduce=self.reduce)
+            if hasattr(self, "_save_feature_cache"):
+                self._save_feature_cache(self.ds)
         self._populate_peak_table()
         self._populate_peak_combos()
         self._build_class_map()
@@ -759,10 +761,34 @@ class FeaturesTabMixin:
             return
         keep = [p for i, p in enumerate(self.peaks) if i not in drop]
         self.record_undo("remove features")
+        # Slice removed columns out of the already-extracted feature matrix in-memory
+        # instead of forcing a full .ibd re-read (even if ds._feat was None or partial).
+        if self.ds is not None and getattr(self.ds, "_feat", None) is not None:
+            f = self.ds._feat
+            if not keep:
+                self.ds._feat = None
+            else:
+                have = {}
+                for j, m in enumerate(f.peaks):
+                    have.setdefault(float(m), j)
+                keep_sorted = sorted(keep, key=lambda p: p["mz"])
+                cols = [have[float(p["mz"])] for p in keep_sorted if float(p["mz"]) in have]
+                if cols:
+                    from ..msi import _Features
+                    new_mzs = np.asarray(
+                        [float(p["mz"]) for p in keep_sorted if float(p["mz"]) in have],
+                        dtype=float)
+                    self.ds._feat = _Features(peaks=new_mzs, matrix=f.matrix[:, cols],
+                                              tol_ppm=f.tol_ppm, reduce=f.reduce)
+                    if len(cols) == len(keep_sorted) and hasattr(self, "_save_feature_cache"):
+                        self._save_feature_cache(self.ds)
+                else:
+                    self.ds._feat = None
         # reannotate=False: editing the list defers ID to the explicit 'Identify lipids' step
-        # (same contract as add/import), so a removal doesn't trigger the FDR storm. Extraction
-        # stays on — a removal is a subset of the cached matrix, so it's a cheap column slice.
-        self._set_peaks(keep, msg=f"Removed {len(drop)} feature(s).", reannotate=False)
+        # (same contract as add/import), so a removal doesn't trigger the FDR storm.
+        # extract=False: ds._feat was already sliced in-memory above (zero disk I/O).
+        self._set_peaks(keep, msg=f"Removed {len(drop)} feature(s).", reannotate=False,
+                        extract=False)
 
     def _clear_features(self):
         """Clear the feature list *from view* without destroying it. The working table,

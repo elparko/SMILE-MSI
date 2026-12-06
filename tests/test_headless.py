@@ -280,3 +280,13 @@ def test_open_slide_without_a_session_says_so(home, bare_imzml):
     slide = headless.open_slide(bare_imzml)
     assert slide.note == "no saved session found for bare.imzML; opened with defaults"
     assert slide.summary()["note"] == slide.note
+
+
+def test_open_dataset_builds_cube_by_default(home, bare_imzml):
+    """open_dataset builds the fast m/z cube by default so downstream headless
+    annotation/isotope passes don't re-stream the .ibd on every candidate."""
+    ds = headless.open_dataset(bare_imzml)
+    assert ds._cube is not None
+    assert ds._mean is not None and ds._pix is not None
+    ds_no_cube = headless.open_dataset(bare_imzml, build_cube=False)
+    assert ds_no_cube._cube is None

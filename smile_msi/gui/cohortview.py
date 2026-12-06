@@ -83,14 +83,13 @@ class CohortMixin:
         sec = _CollapsibleSection("Samples", on_toggle=self._relayout_right_sections)
         self._populate_samples_section(sec.body_layout)
         self._samples_section = sec          # kept so the Cohort tabs can reveal it on demand
-        # which sample/cohort you're in is the top-level context → pin above Display
-        self._right_sections_layout.insertWidget(self._section_index_offset, sec)
-        self._right_sections.insert(0, sec)
+        # a full-height tab of the inspector: Features · Regions · Samples · Display
+        self._add_inspector_page(sec)
         self._relayout_right_sections()
         self._refresh_sample_tree()
 
     def _populate_samples_section(self, lay):
-        row = QtWidgets.QHBoxLayout()
+        row = common.FlowLayout(spacing=4)
         b_open = QtWidgets.QPushButton("Open files…")
         b_open.setIcon(icon("open"))
         b_open.setToolTip("Open one or more imzML files; the first becomes active and "
@@ -129,7 +128,7 @@ class CohortMixin:
         self.sample_tree.setColumnCount(4)
         self.sample_tree.setHeaderLabels(["Name", "Group", "Region", "#px"])
         self.sample_tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
-        self.sample_tree.setMaximumHeight(300)        # a touch taller now it's a real table
+        self.sample_tree.setMinimumHeight(160)        # full-height tab: the roster takes the room
         self.sample_tree.setRootIsDecorated(False)    # groups are headers, not expandable arrows
         self.sample_tree.itemDoubleClicked.connect(self._cohort_tree_activated)
         self.sample_tree.setToolTip("Double-click a sample to switch to it. Click a column header "
@@ -145,12 +144,15 @@ class CohortMixin:
         # rows WITHIN each group on render rather than QTreeWidget.sortItems (which would reorder
         # the group headers too), so 'named groups first, Ungrouped last' always holds.
         self._sample_sort = None
-        lay.addWidget(self.sample_tree)
+        lay.addWidget(self.sample_tree, 1)
+        self._sample_empty = common.table_placeholder(
+            self.sample_tree, "No samples in the cohort yet\n\nOpen files… or Add saved… to "
+                              "build a cohort for cross-sample comparison.")
         lay.addWidget(common.note("Double-click a sample to switch to it · select sample(s) and 'Set group ▾' to label them as the Group A / Group B compared in the Cohort tab."))
 
         # group assignment used to be right-click-only (undiscoverable); a visible button
         # makes the groups the Cohort tab's A/B dropdowns read from actually reachable.
-        grp_row = QtWidgets.QHBoxLayout()
+        grp_row = common.FlowLayout(spacing=4)
         b_group = QtWidgets.QToolButton()
         b_group.setText("Set group")                       # ▾ drawn by QSS (menuButton chevron)
         b_group.setObjectName("menuButton")                # match the Auto-group pill beside it
@@ -183,7 +185,6 @@ class CohortMixin:
                         tooltip="Load a CSV that maps each sample to metadata (and optionally "
                                 "a group). Columns become metadata you can group and filter by.")
         grp_row.addWidget(b_meta)
-        grp_row.addStretch(1)
         lay.addLayout(grp_row)
 
         # Cohort-level analysis option: how slides are scaled to be comparable before the pooled
@@ -193,6 +194,9 @@ class CohortMixin:
         scale_row.addWidget(QtWidgets.QLabel("Cross-sample scaling"))
         self.cembed_scaling_combo = NoScrollComboBox()
         self.cembed_scaling_combo.addItems([SCALE_ALIGN, SCALE_COHORT, SCALE_NONE])
+        self.cembed_scaling_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cembed_scaling_combo.setMinimumContentsLength(14)   # never pins the inspector wide
         self.cembed_scaling_combo.setToolTip(
             "How slides are made comparable before the pooled UMAP embedding (Cohort UMAP tab):\n"
             "• Align samples (z-score) — per-sample z-score; removes each slide's overall "
@@ -210,21 +214,23 @@ class CohortMixin:
         b_cmp.setIcon(icon("navigate"))
         b_cmp.setToolTip("Open the Cohort tab to compare groups across samples")
         b_cmp.clicked.connect(self._goto_cohort_tab)
-        lay.addWidget(b_cmp)
+        cohort_row = common.FlowLayout(spacing=4)
+        cohort_row.addWidget(b_cmp)
 
         b_correct = QtWidgets.QPushButton("Correct batches…")
         b_correct.setIcon(icon("settings"))
         b_correct.setToolTip("Run ComBat batch correction over the assigned batches and report "
                              "before/after QC (assign batches with Auto-batch ▾ first).")
         b_correct.clicked.connect(self._cohort_correct_batches)
-        lay.addWidget(b_correct)
+        cohort_row.addWidget(b_correct)
 
         b_batch_export = QtWidgets.QPushButton("Batch export across sections…")
         b_batch_export.setIcon(icon("export"))
         b_batch_export.setToolTip("Open the Export Studio to render ion images for chosen feature "
                                   "lists across these samples (sections) in one pass.")
         b_batch_export.clicked.connect(self.open_export_studio)
-        lay.addWidget(b_batch_export)
+        cohort_row.addWidget(b_batch_export)
+        lay.addLayout(cohort_row)
 
     def _reveal_samples_panel(self):
         """Open the right-hand panel (if it was dragged shut) and expand + scroll to the
@@ -242,10 +248,10 @@ class CohortMixin:
         if sec is None:
             self.statusBar().showMessage("Samples panel isn't available yet.")
             return
-        sec.header.setChecked(True)                      # expand (no-op if already open)
-        scroll = getattr(self, "right_panel", None)
-        if scroll is not None:                           # defer: scroll after the layout settles
-            QtCore.QTimer.singleShot(0, lambda: scroll.ensureWidgetVisible(sec))
+        sec.header.setChecked(True)                      # bring the Samples tab forward
+        tabs = getattr(self, "inspector_tabs", None)
+        if tabs is not None:
+            tabs.setCurrentWidget(sec)
         # Always give feedback — when the panel was already open the reveal is invisible, so a
         # status line tells the user where to look and what the buttons there do.
         self.statusBar().showMessage(
@@ -547,15 +553,17 @@ class CohortMixin:
         targets = sorted({float(m) for m in (targets or []) if m and float(m) > 0})
         if not targets or mask is None:
             return []
-        # Prefer the in-memory m/z cube (instant CSR.T@vec) over a full-resolution streaming
-        # disk re-read of the region's pixels — we only sample at target m/z, so the cube's bin
-        # resolution is enough (the nearest-bin fallback below covers coarse bins). Matches the
-        # cube-first pattern used for every other region spectrum; falls back to the exact
-        # streaming mean only when no cube has been built.
+        bmask = np.asarray(mask, dtype=bool)
+        if not bmask.any():
+            return []
+        # Prefer the in-memory / on-disk m/z cube (instant CSR.T@vec, or small-mask raw-row
+        # binning on large CubeStores) over a full-resolution streaming disk re-read — we only
+        # sample at target m/z, so the cube's bin resolution is enough (the nearest-bin fallback
+        # below covers coarse bins). Falls back to streaming mean when no cube has been built.
         cube_mean = getattr(self.ds, "cube_mean_spectrum", None)
-        ms = cube_mean(mask) if cube_mean is not None else None
+        ms = cube_mean(bmask) if cube_mean is not None else None
         if ms is None:
-            ms = self.ds.mean_spectrum(mask=mask)
+            ms = self.ds.mean_spectrum(mask=bmask)
         axis, spec = ms
         axis = np.asarray(axis, dtype=float)
         spec = np.asarray(spec, dtype=float)
@@ -563,13 +571,21 @@ class CohortMixin:
             return []
         base = float(spec.max())
         tol = float(getattr(self, "ppm", 0.0) or 0.0) * 1e-6
+        t_arr = np.asarray(targets, dtype=float)
+        w = t_arr * tol
+        los = np.searchsorted(axis, t_arr - w)
+        his = np.searchsorted(axis, t_arr + w, side="right")
+        n_ax = len(axis)
         peaks = []
-        for mz in targets:
-            w = mz * tol
-            lo = int(np.searchsorted(axis, mz - w))
-            hi = int(np.searchsorted(axis, mz + w, side="right"))
-            if hi <= lo:                               # no bin in window → nearest bin
-                j = int(np.argmin(np.abs(axis - mz)))
+        for idx, mz in enumerate(targets):
+            lo, hi = int(los[idx]), int(his[idx])
+            if hi <= lo:                               # no bin in window → nearest bin (O(1))
+                if lo <= 0:
+                    j = 0
+                elif lo >= n_ax:
+                    j = n_ax - 1
+                else:
+                    j = lo - 1 if (mz - axis[lo - 1]) <= (axis[lo] - mz) else lo
                 inten = float(spec[j])
             else:
                 inten = float(spec[lo:hi].max())
@@ -3361,6 +3377,11 @@ class CohortMixin:
         self.cembed_mindist.setValue(0.0)        # atlas default: packs points tightest
         self.cembed_mindist.setToolTip("UMAP min_dist — lower packs points tighter (0 = the "
                                        "kidney-atlas default).")
+        self.cembed_fast_chk = QtWidgets.QCheckBox("Fast UMAP (multi-core)")
+        self.cembed_fast_chk.setChecked(True)
+        self.cembed_fast_chk.setToolTip(
+            "Run UMAP across all CPU cores (deterministic=False) for faster interactive "
+            "exploration. Uncheck for strictly reproducible, single-threaded UMAP.")
         self.cembed_regions_btn = self._build_cembed_region_picker()
         b_samples = QtWidgets.QPushButton("Samples…")
         b_samples.setToolTip("Open the Samples panel to add the slides this embedding pools")
@@ -3379,7 +3400,7 @@ class CohortMixin:
                          ("Match", self.cembed_tol_spin), ("Min prevalence", self.cembed_prev_spin)):
             bar.add_group(lab, wdg)
         bar.add_more(("Metric", self.cembed_metric), ("Neighbours", self.cembed_nn),
-                     ("Min dist", self.cembed_mindist), label="UMAP params")
+                     ("Min dist", self.cembed_mindist), self.cembed_fast_chk, label="UMAP params")
         bar.add_more(("Cluster by", self.cembed_cluster_method), ("Clusters (k)", self.cembed_cluster_k),
                      label="Clustering")
         bar.add(self.cembed_regions_btn, self._build_cohort_sample_picker(), b_samples, b_run)
@@ -3479,6 +3500,8 @@ class CohortMixin:
         mindist = float(self.cembed_mindist.value())
         unit = self.cembed_unit_combo.currentText()
         seed = profiles.active_seed()
+        fast_chk = getattr(self, "cembed_fast_chk", None)
+        deterministic = not (fast_chk.isChecked() if fast_chk is not None else False)
         exclude = set(getattr(self, "_cembed_region_unchecked", set()))   # regions to leave out
 
         def work(progress=None):
@@ -3513,13 +3536,15 @@ class CohortMixin:
                         cohort_norm=cohort_scale, progress=progress,
                         random_state=seed, metric=metric, n_neighbors=nn, min_dist=mindist,
                         keep_features=True,    # keep features → colour-by-lipid in Studio
-                        keep_geometry=True)    # keep pixel row/col → spatial cluster back-map
+                        keep_geometry=True,    # keep pixel row/col → spatial cluster back-map
+                        deterministic=deterministic)
                 regions_of = self._cembed_regions_of(
                     whole_slide=(unit == "Sample means"), exclude=exclude)
                 return multivariate.pooled_region_embedding(
                     refs, targets, loader=loader.load, regions_of=regions_of, unit="region",
                     method=method, tol_ppm=tol, standardize_per_sample=zscore, progress=progress,
-                    random_state=seed, metric=metric, n_neighbors=nn, min_dist=mindist)
+                    random_state=seed, metric=metric, n_neighbors=nn, min_dist=mindist,
+                    deterministic=deterministic)
             finally:
                 loader.close()
 
@@ -3738,26 +3763,77 @@ class CohortMixin:
         # Group — also the fallback for "Region" on a per-pixel embedding (no region per point)
         return np.array([g or UNGROUPED for g in emb.group], dtype=object)
 
-    def _cembed_cluster_labels(self, emb):
-        """Unsupervised cluster label per point (``'Cluster N'`` / ``'Noise'``), computed in
-        the embedding plane and cached on the embedding — recomputed only when the cluster
-        method / k changes. This is the 'molecular histology' grouping the atlas figures
-        colour by; :meth:`_cembed_cluster_map` paints the same labels back onto tissue."""
+    def _cembed_cluster_params(self, emb):
+        """Current ``(method, k, cache_key)`` for clustering ``emb``."""
         method = ("hdbscan" if self.cembed_cluster_method.currentText().lower().startswith("hdb")
                   else "kmeans")
         k = int(self.cembed_cluster_k.value())
         key = (method, k, int(emb.coords.shape[0]))
+        return method, k, key
+
+    def _cembed_cached_cluster_labels(self, emb):
+        """Return cached cluster labels for ``emb`` matching current controls, or ``None``."""
+        _, _, key = self._cembed_cluster_params(emb)
         if getattr(emb, "_cluster_key", None) == key and getattr(emb, "_cluster_labels", None) is not None:
             return emb._cluster_labels
+        return None
+
+    @staticmethod
+    def _compute_cembed_clusters(coords, method, k, seed):
+        """Pure worker-safe clustering of embedding coordinates → ``(raw_int, labels_obj)``."""
         from .. import multivariate
-        raw = multivariate.cluster_points(emb.coords, method=method, k=k,
-                                          random_state=profiles.active_seed())
-        labels = np.array(["Noise" if int(v) < 0 else f"Cluster {int(v) + 1}" for v in raw],
+        raw = multivariate.cluster_points(coords, method=method, k=k, random_state=seed)
+        raw_arr = np.asarray(raw, dtype=int)
+        labels = np.array(["Noise" if int(v) < 0 else f"Cluster {int(v) + 1}" for v in raw_arr],
                           dtype=object)
+        return raw_arr, labels
+
+    def _cembed_cluster_labels(self, emb):
+        """Unsupervised cluster label per point (``'Cluster N'`` / ``'Noise'``), computed in
+        the embedding plane and cached on the embedding — recomputed only when the cluster
+        method / k changes. Synchronous helper (also used by tests and after async cache fill);
+        interactive GUI paths go through :meth:`_ensure_cembed_clusters_async`."""
+        cached = self._cembed_cached_cluster_labels(emb)
+        if cached is not None:
+            return cached
+        method, k, key = self._cembed_cluster_params(emb)
+        raw_arr, labels = self._compute_cembed_clusters(
+            emb.coords, method, k, profiles.active_seed())
         emb._cluster_labels = labels
-        emb._cluster_raw = np.asarray(raw, dtype=int)
+        emb._cluster_raw = raw_arr
         emb._cluster_key = key
         return labels
+
+    def _ensure_cembed_clusters_async(self, emb, on_ready):
+        """Ensure cluster labels for ``emb`` are cached without blocking the GUI thread, then
+        invoke ``on_ready(labels)`` on the GUI thread. Cache hits invoke ``on_ready`` inline."""
+        cached = self._cembed_cached_cluster_labels(emb)
+        if cached is not None:
+            on_ready(cached)
+            return
+        method, k, key = self._cembed_cluster_params(emb)
+        seed = profiles.active_seed()
+        coords = np.asarray(emb.coords)
+        gen = getattr(self, "_cembed_cluster_gen", 0) + 1
+        self._cembed_cluster_gen = gen
+
+        def job():
+            return self._compute_cembed_clusters(coords, method, k, seed)
+
+        def finish(res):
+            if res is None:
+                return
+            raw_arr, labels = res
+            emb._cluster_labels = labels
+            emb._cluster_raw = raw_arr
+            emb._cluster_key = key
+            if getattr(self, "_cembed_cluster_gen", None) != gen:
+                return                           # superseded by a newer cluster request
+            if getattr(self, "_cembed_emb", None) is not emb:
+                return                           # embedding replaced while worker ran
+            on_ready(labels)
+
+        self._run(job, on_done=finish, busy="Clustering embedding…")
 
     def _schedule_cembed_recluster(self, *_):
         """Debounce rapid cluster-control changes (spinning k, switching method) into a single
@@ -3777,10 +3853,17 @@ class CohortMixin:
         emb = getattr(self, "_cembed_emb", None)
         if emb is None:
             return
+        color = self.cembed_color_combo.currentText()
+        if color == "Cluster" and self._cembed_cached_cluster_labels(emb) is None:
+            # Compute clusters on a background worker so the window never freezes on large clouds.
+            def _redraw_when_ready(_labels):
+                if self.cembed_color_combo.currentText() == "Cluster":
+                    self._draw_cembed()
+            self._ensure_cembed_clusters_async(emb, _redraw_when_ready)
+            return
         self.cembed_plot.clear()
         if self.cembed_legend is not None:
             self.cembed_legend.clear()
-        color = self.cembed_color_combo.currentText()
         labels = self._cembed_label_array(emb, color)
         uniq = list(dict.fromkeys(labels.tolist()))     # first-seen order → stable colours
         color_key = {u: REGION_PALETTE[i % len(REGION_PALETTE)] for i, u in enumerate(uniq)}
@@ -4059,6 +4142,13 @@ class CohortMixin:
     def _open_cembed_studio(self):
         """Hand the pooled embedding to UMAP Studio (Sample / Group / Region / Cluster + feature
         channels) — the interactive figure editor."""
+        emb = getattr(self, "_cembed_emb", None)
+        if emb is None or emb.coords.shape[0] == 0:
+            self.statusBar().showMessage("Run a pooled embedding first.")
+            return
+        if getattr(emb, "px_row", None) is not None and self._cembed_cached_cluster_labels(emb) is None:
+            self._ensure_cembed_clusters_async(emb, lambda _labels: self._open_cembed_studio())
+            return
         data = self._cembed_embedding_data()
         if data is None:
             self.statusBar().showMessage("Run a pooled embedding first.")
@@ -4068,6 +4158,13 @@ class CohortMixin:
     def _export_cembed_dialog(self):
         """Publication export of the pooled-embedding scatter (live preview + colour-by /
         density-or-dots + Style preset), replacing the raw pyqtgraph screenshot."""
+        emb = getattr(self, "_cembed_emb", None)
+        if emb is None or emb.coords.shape[0] == 0:
+            self.statusBar().showMessage("Run a pooled embedding first.")
+            return
+        if getattr(emb, "px_row", None) is not None and self._cembed_cached_cluster_labels(emb) is None:
+            self._ensure_cembed_clusters_async(emb, lambda _labels: self._export_cembed_dialog())
+            return
         data = self._cembed_embedding_data()
         if data is None:
             self.statusBar().showMessage("Run a pooled embedding first.")
@@ -4086,7 +4183,10 @@ class CohortMixin:
             self.statusBar().showMessage("Run a Pixels-unit embedding first — the cluster map "
                                          "needs per-pixel tissue coordinates.")
             return
-        labels = self._cembed_cluster_labels(emb)
+        self._ensure_cembed_clusters_async(
+            emb, lambda labels: self._show_cembed_cluster_map(emb, labels))
+
+    def _show_cembed_cluster_map(self, emb, labels):
         uniq = list(dict.fromkeys(labels.tolist()))
         color_key = {u: REGION_PALETTE[i % len(REGION_PALETTE)] for i, u in enumerate(uniq)}
         fig = self._build_cluster_map_figure(emb, labels, color_key)

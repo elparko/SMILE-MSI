@@ -141,7 +141,11 @@ class AnalysisTabsMixin:
                 return
             self.record_undo("co-localized list")
             ctx = self._mean_spec_ctx()                   # shared mean spectrum for all ions
+            # extract=False: spatial.colocalize already extracted/cached features off-thread;
+            # skip forcing a synchronous full-slide ensure_features pass on the GUI thread
+            # (and preserve the superset feature cache on ds._feat).
             self._set_peaks([self._peak_from_mz(m, ctx) for m in mzs],
+                            extract=False,
                             msg=(f"Saved feature list '{name}' ({len(mzs)} ions co-localized "
                                  f"with m/z {target_mz:.4f})."))
             dlg.accept()

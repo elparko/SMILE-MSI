@@ -59,6 +59,7 @@ All algorithms are reimplemented clean-room from the publications above.
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -664,24 +665,147 @@ def build_channel_volume(stack: SectionStack, mz: float, loader, *,
                      pixel_size_um=pixel_size_um)
 
 
+_WARP_KERNEL_CACHE = None
+
+
+def _get_warp_kernel():
+    """Return a compiled Numba ``@njit(parallel=True)`` bilinear warp kernel, or
+    ``None`` when Numba is unavailable (falls back to SciPy ``map_coordinates``)."""
+    global _WARP_KERNEL_CACHE
+    if _WARP_KERNEL_CACHE is not None:
+        return _WARP_KERNEL_CACHE if _WARP_KERNEL_CACHE is not False else None
+    try:
+        from numba import njit, prange
+    except ImportError:
+        _WARP_KERNEL_CACHE = False
+        return None
+
+    @njit(parallel=True, cache=True)
+    def _warp_bilinear_numba(img: np.ndarray, Minv: np.ndarray,
+                             Hg: int, Wg: int) -> np.ndarray:
+        Hp, Wp = img.shape
+        out = np.full((Hg, Wg), np.nan, dtype=np.float64)
+        if Hp == 0 or Wp == 0 or Hg == 0 or Wg == 0:
+            return out
+        m00 = Minv[0, 0]; m01 = Minv[0, 1]; m02 = Minv[0, 2]
+        m10 = Minv[1, 0]; m11 = Minv[1, 1]; m12 = Minv[1, 2]
+        m20 = Minv[2, 0]; m21 = Minv[2, 1]; m22 = Minv[2, 2]
+        max_c = float(Wp - 1)
+        max_r = float(Hp - 1)
+        wp_m1 = Wp - 1
+        hp_m1 = Hp - 1
+        for r in prange(Hg):
+            rf = float(r)
+            for c in range(Wg):
+                cf = float(c)
+                w = m20 * cf + m21 * rf + m22
+                if w == 0.0:
+                    w = 1.0
+                pc = (m00 * cf + m01 * rf + m02) / w
+                pr = (m10 * cf + m11 * rf + m12) / w
+                if pc >= 0.0 and pc <= max_c and pr >= 0.0 and pr <= max_r:
+                    c0 = int(math.floor(pc))
+                    r0 = int(math.floor(pr))
+                    fc = pc - c0
+                    fr = pr - r0
+                    c1 = c0 + 1
+                    r1 = r0 + 1
+                    if c0 < 0:
+                        c0 = 0
+                    elif c0 > wp_m1:
+                        c0 = wp_m1
+                    if c1 < 0:
+                        c1 = 0
+                    elif c1 > wp_m1:
+                        c1 = wp_m1
+                    if r0 < 0:
+                        r0 = 0
+                    elif r0 > hp_m1:
+                        r0 = hp_m1
+                    if r1 < 0:
+                        r1 = 0
+                    elif r1 > hp_m1:
+                        r1 = hp_m1
+
+                    va = img[r0, c0]
+                    vb = img[r0, c1]
+                    vc = img[r1, c0]
+                    vd = img[r1, c1]
+
+                    if math.isfinite(va):
+                        fa = va; ma = 1.0
+                    else:
+                        fa = 0.0; ma = 0.0
+                    if math.isfinite(vb):
+                        fb = vb; mb = 1.0
+                    else:
+                        fb = 0.0; mb = 0.0
+                    if math.isfinite(vc):
+                        fc_v = vc; mc = 1.0
+                    else:
+                        fc_v = 0.0; mc = 0.0
+                    if math.isfinite(vd):
+                        fd = vd; md = 1.0
+                    else:
+                        fd = 0.0; md = 0.0
+
+                    om_fc = 1.0 - fc
+                    om_fr = 1.0 - fr
+                    mask_v = (ma * om_fc + mb * fc) * om_fr + (mc * om_fc + md * fc) * fr
+                    if mask_v > 0.5:
+                        out[r, c] = (
+                            (fa * om_fc + fb * fc) * om_fr
+                            + (fc_v * om_fc + fd * fc) * fr
+                        )
+        return out
+
+    _WARP_KERNEL_CACHE = _warp_bilinear_numba
+    return _warp_bilinear_numba
+
+
+def _warp_to_grid_scipy(img: np.ndarray, Minv: np.ndarray,
+                        Hg: int, Wg: int) -> np.ndarray:
+    """SciPy ``map_coordinates`` fallback for :func:`_warp_to_grid`."""
+    from scipy.ndimage import map_coordinates
+
+    Hp, Wp = img.shape
+    if Hp == 0 or Wp == 0 or Hg == 0 or Wg == 0:
+        return np.full((Hg, Wg), np.nan, dtype=np.float64)
+    yy, xx = np.mgrid[0:Hg, 0:Wg]
+    xx_f = xx.astype(np.float64)
+    yy_f = yy.astype(np.float64)
+    w = Minv[2, 0] * xx_f + Minv[2, 1] * yy_f + Minv[2, 2]
+    w = np.where(w == 0.0, 1.0, w)
+    pc = (Minv[0, 0] * xx_f + Minv[0, 1] * yy_f + Minv[0, 2]) / w
+    pr = (Minv[1, 0] * xx_f + Minv[1, 1] * yy_f + Minv[1, 2]) / w
+    in_bounds = (pc >= 0.0) & (pc <= Wp - 1) & (pr >= 0.0) & (pr <= Hp - 1)
+    finite = np.isfinite(img)
+    filled = np.where(finite, img, 0.0)
+    valid = finite.astype(np.float64)
+    coords = np.array([pr, pc])
+    warped = map_coordinates(filled, coords, order=1, mode="constant", cval=0.0, prefilter=False)
+    mask = map_coordinates(valid, coords, order=1, mode="constant", cval=0.0, prefilter=False)
+    return np.where(in_bounds & (mask > 0.5), warped, np.nan)
+
+
 def _warp_to_grid(image: np.ndarray, matrix: np.ndarray, out_hw: tuple[int, int]) -> np.ndarray:
     """Resample ``image`` onto ``out_hw`` through a ``3x3`` transform, preserving
     NaN no-data.
 
-    Builds a :class:`registration.RegistrationResult` around ``matrix`` and warps via
-    :func:`registration.warp_image` (pure-numpy inverse sampling). ``warp_image`` has
-    no NaN concept, so no-data is tracked with a companion mask warped at the same
-    transform (``order=0``) and reapplied.
+    Uses a single-pass parallel Numba bilinear kernel (with a SciPy ``map_coordinates``
+    fallback) that matches :func:`registration.warp_image` (bilinear + companion
+    validity mask thresholded at ``> 0.5``) to machine precision.
     """
-    M = np.asarray(matrix, dtype=float)
-    res = registration.RegistrationResult(kind="affine", matrix=M)
-    img = np.asarray(image, dtype=float)
-    valid = np.isfinite(img).astype(float)
-    filled = np.where(np.isfinite(img), img, 0.0)
-    warped = registration.warp_image(res, filled, out_hw, order=1, cval=0.0)
-    mask = registration.warp_image(res, valid, out_hw, order=1, cval=0.0)
-    out = np.where(mask > 0.5, warped, np.nan)
-    return out
+    M = np.asarray(matrix, dtype=np.float64)
+    img = np.ascontiguousarray(image, dtype=np.float64)
+    if img.ndim != 2:
+        raise ValueError(f"image must be 2-D grayscale; got shape {img.shape}.")
+    Hg, Wg = int(out_hw[0]), int(out_hw[1])
+    Minv = np.ascontiguousarray(np.linalg.inv(M), dtype=np.float64)
+    kernel = _get_warp_kernel()
+    if kernel is not None:
+        return kernel(img, Minv, Hg, Wg)
+    return _warp_to_grid_scipy(img, Minv, Hg, Wg)
 
 
 # --------------------------------------------------------------------------- #

@@ -18,17 +18,43 @@ import numpy as np
 from .constants import DEFAULT_TOL_PPM
 
 
+def _as_float(img: np.ndarray) -> np.ndarray:
+    """View ``img`` as a floating-point array without copying when already float32/float64."""
+    arr = np.asarray(img)
+    return arr if arr.dtype.kind == "f" else arr.astype(np.float64)
+
+
+def _finite_values(a: np.ndarray) -> np.ndarray:
+    """1D view/array of finite entries in ``a``; avoids a full-grid copy when all values
+    are finite."""
+    if not a.size:
+        return a.ravel()
+    mask = np.isfinite(a)
+    if mask.all():
+        return a.ravel()
+    return a[mask]
+
+
 def quantile_clip(img: np.ndarray, low: float = 0.0, high: float = 99.0) -> np.ndarray:
     """Clip an image to the [low, high] percentile of its finite values (hotspot
     removal). ``high=99`` drops the top 1% of saturating pixels."""
-    img = np.asarray(img, float)
-    finite = img[np.isfinite(img)]
+    a = _as_float(img)
+    finite = _finite_values(a)
     if not finite.size:
-        return img
-    lo, hi = np.percentile(finite, (low, high))   # one pass for both cut points
+        return a
+    if low <= 0.0 and high >= 100.0:
+        return a
+    if low <= 0.0:
+        lo = float(finite.min())
+        hi = float(np.percentile(finite, high))
+    elif high >= 100.0:
+        lo = float(np.percentile(finite, low))
+        hi = float(finite.max())
+    else:
+        lo, hi = np.percentile(finite, (low, high))   # one pass for both cut points
     if hi <= lo:
-        return img
-    return np.clip(img, lo, hi)
+        return a
+    return np.clip(a, lo, hi)
 
 
 def relative_max(img: np.ndarray, high: float = 99.0) -> float:
@@ -38,8 +64,8 @@ def relative_max(img: np.ndarray, high: float = 99.0) -> float:
     threshold :func:`quantile_clip` uses — so a genuine hotspot sitting above the
     clip reads **over 100%** (a pixel at 1.58x the clip value → ``158``). Returns
     ``0.0`` when the image is empty or the anchor is non-positive."""
-    a = np.asarray(img, float)
-    finite = a[np.isfinite(a)]
+    a = _as_float(img)
+    finite = _finite_values(a)
     if not finite.size:
         return 0.0
     anchor = float(np.percentile(finite, high))
@@ -61,8 +87,8 @@ def relative_window(img: np.ndarray, lo: float, hi: float, clip: float = 99.0,
     Pass an explicit ``anchor`` (an absolute intensity) to use it as the 100% value instead of
     the per-image ``clip`` percentile — this is how the Export Studio maps one shared intensity
     window across several sections so the same ion is honestly comparable between slides."""
-    a = np.asarray(img, float)
-    finite = a[np.isfinite(a)]
+    a = _as_float(img)
+    finite = _finite_values(a)
     if not finite.size:
         return a
     anchor = float(anchor) if (anchor is not None and anchor > 0) else float(np.percentile(finite, clip))
@@ -76,10 +102,10 @@ def relative_window(img: np.ndarray, lo: float, hi: float, clip: float = 99.0,
 
 def _norm01(img, low, high):
     img = quantile_clip(img, low, high)
-    finite = img[np.isfinite(img)]
+    finite = _finite_values(img)
     if not finite.size:
         return np.zeros_like(img)
-    lo, hi = finite.min(), finite.max()
+    lo, hi = float(finite.min()), float(finite.max())
     return np.clip((img - lo) / (hi - lo + 1e-12), 0, 1)
 
 

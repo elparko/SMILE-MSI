@@ -83,6 +83,11 @@ class LipizoneView(QtWidgets.QWidget):
         self._scale = LZ.auto_dot_scale(lz.height, lz.width)
         self._items = {}                        # node id → QTreeWidgetItem
         self._syncing = False
+        self._leaf_grid = None                  # cached (H, W) uint8/uint16 leaf-index grid
+        self._leaf_ids = None                   # unique leaf node ids matching grid slots 1..N
+        self._dot_cover_cache = None            # ((scale, dot, shape), cover_2d)
+        self._swatch_cache = {}                 # (r, g, b) -> QIcon
+        self._tree_style_state = {}             # nid -> (rgb_key, is_bold)
 
         # --- controls ------------------------------------------------------- #
         bar = common.ControlBar()
@@ -313,13 +318,83 @@ class LipizoneView(QtWidgets.QWidget):
         self._restyle_tree()
         self._render_info()
 
+    def _ensure_leaf_grid(self):
+        """Build and cache a compact 2D integer grid of per-pixel leaf indices
+        (``0`` = background, ``1..n_leaves`` = index into ``self._leaf_ids``).
+        Because every level's label and any node's highlight mask depend only on the
+        pixel's leaf, selection/scheme/level changes only rebuild the small
+        ``(n_leaves + 1, 3)`` LUT and gather."""
+        if self._leaf_grid is not None:
+            return self._leaf_grid, self._leaf_ids
+        lz = self.lz
+        leaf_of = np.asarray(lz.leaf_of, dtype=np.intp)
+        if leaf_of.size:
+            uniq, inv = np.unique(leaf_of, return_inverse=True)
+            n = uniq.size
+            dtype = np.uint8 if n <= 254 else (np.uint16 if n <= 65534 else np.int32)
+            grid = np.zeros((int(lz.height), int(lz.width)), dtype=dtype)
+            grid[lz.rows, lz.cols] = (inv + 1).astype(dtype)
+        else:
+            uniq = np.empty(0, dtype=np.intp)
+            grid = np.zeros((int(lz.height), int(lz.width)), dtype=np.uint8)
+        self._leaf_grid = grid
+        self._leaf_ids = uniq
+        return grid, uniq
+
+    def _dot_cover(self, s: int) -> np.ndarray:
+        """Cached ``(s, s)`` antialiasing coverage mask for ``(scale, dot, shape)``."""
+        key = (s, float(self.dot), self.shape)
+        cached = self._dot_cover_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        if self.shape == "square":
+            cover = np.ones((s, s), dtype=float)
+        else:
+            yy, xx = np.mgrid[0:s, 0:s] + 0.5
+            r = np.hypot(yy - s / 2.0, xx - s / 2.0)
+            cover = np.clip(float(self.dot) * s / 2.0 - r + 0.5, 0.0, 1.0)
+        self._dot_cover_cache = (key, cover)
+        return cover
+
     def _render_map(self, fit=False):
         try:
             bg = _canvas_rgb()
-            grid, cols = self.lz.display_grid(self.level, self.scheme, highlight=self.selected,
-                                              dim=_DIM, background=bg)
-            rgb = LZ.dot_image(grid, cols, scale=self._scale, dot=self.dot, shape=self.shape,
-                               background=bg)
+            grid, leaf_ids = self._ensure_leaf_grid()
+            lz = self.lz
+            lv = lz.clamp_level(self.level)
+            cols = LZ._rgb255(lz.colors_at(lv, self.scheme)).reshape(-1, 3)
+            bg_arr = LZ._rgb255(np.asarray(bg).reshape(1, 3))[0]
+            n_leaves = leaf_ids.size
+            lut = np.empty((n_leaves + 1, 3), dtype=float)
+            lut[0] = bg_arr
+            if n_leaves:
+                leaf_lab = lz._cut_lut(lv)[leaf_ids]
+                valid = (leaf_lab >= 0) & (leaf_lab < cols.shape[0])
+                lut[1:] = bg_arr
+                if valid.any():
+                    lut[1:][valid] = cols[leaf_lab[valid]]
+                if self.selected is not None and 0 <= int(self.selected) < lz.n_nodes:
+                    sub = np.asarray(lz.subtree(int(self.selected)), dtype=np.intp)
+                    inside_leaf = np.isin(leaf_ids, sub)
+                    dim_mask = valid & ~inside_leaf
+                    if dim_mask.any():
+                        lut[1:][dim_mask] = (
+                            lut[1:][dim_mask] * float(_DIM) + bg_arr * (1.0 - float(_DIM))
+                        )
+            s = int(max(1, self._scale))
+            H, W = grid.shape
+            if s == 1:
+                rgb = np.round(lut).astype(np.uint8)[grid]
+            else:
+                cover = self._dot_cover(s)
+                sprites = bg_arr[None, None, None, :] + (
+                    lut[:, None, None, :] - bg_arr[None, None, None, :]
+                ) * cover[None, :, :, None]
+                sprites = np.round(sprites).astype(np.uint8)
+                out = sprites[grid]
+                rgb = np.ascontiguousarray(
+                    out.transpose(0, 2, 1, 3, 4).reshape(H * s, W * s, 3)
+                )
         except Exception:                                   # noqa: BLE001 — never break the view
             traceback.print_exc()
             return
@@ -393,20 +468,47 @@ class LipizoneView(QtWidgets.QWidget):
 
     def _restyle_tree(self):
         """Swatches follow the scheme; the current level's lipizones are bold and the tree is
-        expanded down to them."""
+        expanded down to them. Single O(N) pass with precomputed level/color lookups and
+        cached swatch icons."""
         if not self._items:
             return
-        cut = set(self.lz.level_nodes(self.level))
+        cut_nodes = self.lz.level_nodes(self.level)
+        cut_colors = self.lz.colors_at(self.level, self.scheme)
+        cut_map = {nid: cut_colors[i] for i, nid in enumerate(cut_nodes)}
+        all_colors = self.lz.node_colors(self.scheme)
+        swatch_cache = self._swatch_cache
+        prev_state = self._tree_style_state
+        level = self.level
         self._syncing = True
+        self.tree.setUpdatesEnabled(False)
         try:
             for nid, item in self._items.items():
                 nd = self.lz.nodes[nid]
-                item.setIcon(0, _swatch(self._node_color(nid)))
-                f = item.font(0)
-                f.setBold(nid in cut)
-                item.setFont(0, f)
-                item.setExpanded(nd.depth < self.level and not nd.is_leaf)
+                in_cut = nid in cut_map
+                rgb = cut_map[nid] if in_cut else all_colors[nid]
+                rgb_key = (
+                    int(round(float(np.clip(rgb[0], 0.0, 1.0)) * 255)),
+                    int(round(float(np.clip(rgb[1], 0.0, 1.0)) * 255)),
+                    int(round(float(np.clip(rgb[2], 0.0, 1.0)) * 255)),
+                )
+                old = prev_state.get(nid)
+                if old is None or old[0] != rgb_key:
+                    ico = swatch_cache.get(rgb_key)
+                    if ico is None:
+                        pm = QtGui.QPixmap(12, 12)
+                        pm.fill(QtGui.QColor(*rgb_key))
+                        ico = swatch_cache[rgb_key] = QtGui.QIcon(pm)
+                    item.setIcon(0, ico)
+                if old is None or old[1] != in_cut:
+                    f = item.font(0)
+                    f.setBold(in_cut)
+                    item.setFont(0, f)
+                want_exp = nd.depth < level and not nd.is_leaf
+                if item.isExpanded() != want_exp:
+                    item.setExpanded(want_exp)
+                prev_state[nid] = (rgb_key, in_cut)
         finally:
+            self.tree.setUpdatesEnabled(True)
             self._syncing = False
 
     def _sync_tree_selection(self):

@@ -53,6 +53,7 @@ from .optical import OpticalMixin
 from .gallery import GalleryMixin
 from .scriptconsole import ScriptConsoleMixin
 from .audit import AuditMixin
+from .palette import CommandPaletteMixin
 
 
 HELP_HTML = """
@@ -159,7 +160,28 @@ class _NoWheelScroll(QtCore.QObject):
         return super().eventFilter(obj, ev)
 
 
-class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentTabMixin, MontageTabMixin, StatsTabMixin, ClassCompareMixin, LipidListMixin, LipidTreeMixin, AnalysisTabsMixin, LibraryTabMixin, RightPanelMixin, OpticalMixin, ExportMixin, StudioMixin, UMAPStudioMixin, ReportTabMixin, HistoryMixin, CohortMixin, CohortSegMixin, GalleryMixin, ScriptConsoleMixin, QtWidgets.QMainWindow):
+class _StatusCancelButton(QtWidgets.QPushButton):
+    """The status-bar Cancel button. Every run path already drives its *enabled* state
+    (on while a cancellable job runs, off when it ends); this button turns that into
+    visibility for itself and its progress-bar ``buddy`` — so the idle status line shows
+    neither an empty progress track nor a dead greyed-out Cancel."""
+    def __init__(self, text, buddy=None, on_change=None, parent=None):
+        super().__init__(text, parent)
+        self._buddy = buddy
+        self._on_change = on_change
+
+    def changeEvent(self, ev):  # noqa: N802 (Qt API)
+        super().changeEvent(ev)
+        if ev.type() == QtCore.QEvent.Type.EnabledChange:
+            on = self.isEnabled()
+            self.setVisible(on)
+            if self._buddy is not None:
+                self._buddy.setVisible(on)
+            if self._on_change is not None:
+                self._on_change()
+
+
+class MainWindow(CommandPaletteMixin, AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentTabMixin, MontageTabMixin, StatsTabMixin, ClassCompareMixin, LipidListMixin, LipidTreeMixin, AnalysisTabsMixin, LibraryTabMixin, RightPanelMixin, OpticalMixin, ExportMixin, StudioMixin, UMAPStudioMixin, ReportTabMixin, HistoryMixin, CohortMixin, CohortSegMixin, GalleryMixin, ScriptConsoleMixin, QtWidgets.QMainWindow):
     # Signal bus (plan 24): long-lived modeless dialogs observe state through these instead
     # of being hand-synced by _sync_region_combos / _refresh_action_states. Each fires once at
     # the very end of its funnel; nothing connects yet, so behaviour is unchanged.
@@ -171,6 +193,7 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SMILE MSI — Spatial Mass Imaging of Lipid Environments")
+        self.setAcceptDrops(True)
         self._size_to_screen()
         self.pool = QtCore.QThreadPool.globalInstance()
 
@@ -260,22 +283,33 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
             self.resize(1100, 760)
             self.setMinimumSize(820, 560)
 
+    def _shortcut_specs(self):
+        """Single source of truth for global QShortcuts — binds them in _setup_shortcuts
+        and feeds the Keyboard Shortcuts cheat sheet (shortcuts_dialog.py)."""
+        K = QtCore.Qt
+        return [
+            ("Ctrl+K",        self.open_command_palette,                      "Command palette",       "Navigation"),
+            ("Ctrl+Shift+P",  self.open_command_palette,                      "Command palette",       "Navigation"),
+            ("P",             self.do_pick_peaks,                             "Find peaks",            "Peaks & features"),
+            ("Shift+P",       self.do_find_spatial_features,                  "Find spatial features", "Peaks & features"),
+            ("Ctrl+D",        self._add_active_to_list,                       "Add peak to list",      "Peaks & features"),
+            (K.Key_Left,      lambda: self._step_peak(-1),                    "Previous peak",         "Peaks & features"),
+            (K.Key_Right,     lambda: self._step_peak(+1),                    "Next peak",             "Peaks & features"),
+            ("R",             lambda: self._reset_spectrum_view(),            "Reset spectrum view",   "Spectrum view"),
+            ("+",             lambda: self.spectrum.getViewBox().scaleBy(x=0.7), "Zoom in",            "Spectrum view"),
+            ("=",             lambda: self.spectrum.getViewBox().scaleBy(x=0.7), "Zoom in",            "Spectrum view"),
+            ("-",             lambda: self.spectrum.getViewBox().scaleBy(x=1.4), "Zoom out",           "Spectrum view"),
+            (K.Key_Escape,    self._on_escape,                                "Cancel ROI / deselect", "Regions & ROI"),
+            ("[",             lambda: self._nudge_brush(-1),                  "Shrink freehand brush", "Regions & ROI"),
+            ("]",             lambda: self._nudge_brush(+1),                  "Grow freehand brush",   "Regions & ROI"),
+            ("Ctrl+Z",        self._undo,                                     "Undo",                  "Editing"),
+        ]
+
     def _setup_shortcuts(self):
-        def sc(keys, fn):
-            QtGui.QShortcut(QtGui.QKeySequence(keys), self, activated=fn)
-        sc("P", self.do_pick_peaks)                                   # pick peaks
-        sc("Shift+P", self.do_find_spatial_features)                  # spatial feature finder
-        sc("Ctrl+D", self._add_active_to_list)                        # ⌘D: add selected peak to the live list
-        sc("R", lambda: self._reset_spectrum_view())                  # reset spectrum view
-        sc("+", lambda: self.spectrum.getViewBox().scaleBy(x=0.7))    # zoom in
-        sc("=", lambda: self.spectrum.getViewBox().scaleBy(x=0.7))
-        sc("-", lambda: self.spectrum.getViewBox().scaleBy(x=1.4))    # zoom out
-        sc(QtCore.Qt.Key_Left, lambda: self._step_peak(-1))           # previous peak
-        sc(QtCore.Qt.Key_Right, lambda: self._step_peak(+1))          # next peak
-        sc(QtCore.Qt.Key_Escape, self._on_escape)                     # cancel ROI / deselect
-        sc("Ctrl+Z", self._undo)                                      # ⌘Z: undo last reversible action
-        sc("[", lambda: self._nudge_brush(-1))                        # shrink freehand brush
-        sc("]", lambda: self._nudge_brush(+1))                        # grow freehand brush
+        self._shortcut_registry = self._shortcut_specs()
+        self._shortcuts = []
+        for keys, fn, _label, _cat in self._shortcut_registry:
+            self._shortcuts.append(QtGui.QShortcut(QtGui.QKeySequence(keys), self, activated=fn))
 
     def _nudge_brush(self, step):
         """Grow/shrink the freehand brush radius (the [ / ] shortcuts)."""
@@ -574,6 +608,15 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         self.optical_show_action.toggled.connect(self._set_optical_on)
 
         helpm = self.menuBar().addMenu("&Help")
+        cp = helpm.addAction("Command palette…")
+        cp.setIcon(common.icon("find"))
+        cp.setToolTip("Jump to any view, analysis, ion, region, or command (Ctrl+K / ⌘K)")
+        cp.triggered.connect(self.open_command_palette)
+        ks = helpm.addAction("Keyboard shortcuts…")
+        ks.setIcon(common.icon("help"))
+        ks.setShortcut(QtGui.QKeySequence("Ctrl+/"))
+        ks.setToolTip("View every keyboard shortcut grouped by category")
+        ks.triggered.connect(self._show_shortcuts)
         qs = helpm.addAction("Quick start")
         qs.setIcon(common.icon("help"))
         qs.triggered.connect(self._show_quickstart)
@@ -695,43 +738,152 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
     # ----- auto-save: the per-sample session is the source of truth -------- #
     def _mark_dirty(self):
         """Flag that the loaded sample's analysis changed and schedule a debounced
-        auto-save. No-ops with no dataset, on the throwaway demo, or while restoring a
-        session (so we never rewrite a file we just read). GUI-thread only — never call
-        from a worker ``fn`` (only from on_done callbacks / Qt slots / record_undo)."""
+        background auto-save using a single restartable QTimer. No-ops with no dataset,
+        on the throwaway demo, or while restoring a session (so we never rewrite a file
+        we just read). GUI-thread only — never call from a worker ``fn`` (only from
+        on_done callbacks / Qt slots / record_undo)."""
         if self.ds is None or self.ds.source == "synthetic" or getattr(self, "_restoring", False):
             return
         self._dirty = True
-        QtCore.QTimer.singleShot(1000, self._flush_autosave)
+        t = getattr(self, "_autosave_timer", None)
+        if t is None:
+            t = QtCore.QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self._autosave_background)
+            self._autosave_timer = t
+        t.start(1000)
 
-    def _flush_autosave(self):
-        """Write the managed session file if anything is pending. Best-effort: an
-        auto-save must never crash the app or interrupt the user."""
+    def _autosave_lock_obj(self):
+        lock = getattr(self, "_autosave_lock", None)
+        if lock is None:
+            import threading
+            lock = threading.Lock()
+            self._autosave_lock = lock
+        return lock
+
+    def _prepare_autosave_payload(self):
+        """Snapshot the managed session payload on the GUI thread, clear ``_dirty``, and
+        return ``(path, state, restored)`` ready for atomic disk persistence (or ``None``
+        when nothing is pending)."""
+        t = getattr(self, "_autosave_timer", None)
+        if t is not None and t.isActive():
+            t.stop()
         if not self._dirty or self.ds is None or self.ds.source == "synthetic":
-            return
-        try:
-            if self._session_path is None:
-                # resolve_session_path adopts an existing (possibly differently-keyed) session
-                # for this slide instead of minting a fresh blank one, so a first edit can't
-                # start a new empty file alongside the one that holds the ROIs.
-                self._session_path = session.resolve_session_path(
-                    self.ds.source, library.dataset_fingerprint(self.ds), self.ds.n_pixels)
-            state = self._session_state()
+            return None
+        if self._session_path is None:
+            # resolve_session_path adopts an existing (possibly differently-keyed) session
+            # for this slide instead of minting a fresh blank one, so a first edit can't
+            # start a new empty file alongside the one that holds the ROIs.
+            self._session_path = session.resolve_session_path(
+                self.ds.source, library.dataset_fingerprint(self.ds), self.ds.n_pixels)
+        state = self._session_state()
+        path = self._session_path
+        restored = bool(getattr(self, "_session_restored", False))
+        self._dirty = False
+        self._save_cube_sidecar()            # cache the fast cube next to the session
+        self._register_active_in_cohort()    # a sample you work on joins the roster
+        return path, state, restored
+
+    def _write_session_guarded(self, path, state, restored):
+        """Write ``state`` to ``path`` atomically under the autosave lock, preserving the
+        non-empty-regions guard so an un-restored blank state never clobbers saved ROIs."""
+        with self._autosave_lock_obj():
             # Never let an empty in-memory region set silently overwrite a populated ROI set on
             # disk. That only happens when this sample's session was NOT restored this load (a
             # fresh open that skipped restore, a restore that raised, or an overlay onto the
             # wrong slide) — in which case self.regions is untrustworthy, so preserve what's on
             # disk. A restored sample with no regions is a real user clear and saves normally.
-            if not state.get("named_regions") and not getattr(self, "_session_restored", False):
-                on_disk = session.existing_named_regions(self._session_path)
+            if not state.get("named_regions") and not restored:
+                on_disk = session.existing_named_regions(path)
                 if on_disk:
                     state["named_regions"] = on_disk
-            session.save_session(self._session_path, state)
-            self._dirty = False
-            self._save_cube_sidecar()            # cache the fast cube next to the session
-            self._register_active_in_cohort()    # a sample you work on joins the roster
+            session.save_session(path, state)
+
+    def _autosave_background(self):
+        """Debounced timer slot: snapshot session state on the GUI thread and persist it
+        on a background daemon thread so JSON/mask writes never stall the UI."""
+        try:
+            payload = self._prepare_autosave_payload()
+            if payload is None:
+                return
+            path, state, restored = payload
+
+            def _write():
+                try:
+                    self._write_session_guarded(path, state, restored)
+                except Exception:  # noqa: BLE001 — autosave is best-effort
+                    import traceback
+                    traceback.print_exc()
+
+            import threading
+            th = threading.Thread(target=_write, daemon=True, name="session-autosave")
+            self._autosave_thread = th
+            th.start()
         except Exception:  # noqa: BLE001 — autosave is best-effort
             import traceback
             traceback.print_exc()
+
+    def _flush_autosave(self):
+        """Write the managed session file synchronously if anything is pending, and wait
+        for any in-flight background autosave to finish. Used on ``closeEvent`` and
+        explicit flush points so no data is ever lost. Best-effort."""
+        try:
+            payload = self._prepare_autosave_payload()
+            if payload is not None:
+                self._write_session_guarded(*payload)
+            else:
+                th = getattr(self, "_autosave_thread", None)
+                if th is not None and th.is_alive():
+                    th.join(timeout=5.0)
+        except Exception:  # noqa: BLE001 — autosave is best-effort
+            import traceback
+            traceback.print_exc()
+
+    def _feature_cache_meta(self, ds, peak_mzs, tol_ppm, reduce) -> dict:
+        """Staleness-guard metadata for ``session.save_feature_cache`` / ``load_feature_cache``."""
+        return {
+            "fingerprint": self._cube_fingerprint(ds),
+            "n_pixels": int(ds.n_pixels),
+            "tol_ppm": float(tol_ppm),
+            "reduce": str(reduce),
+            "peaks": [float(m) for m in peak_mzs],
+        }
+
+    def _save_feature_cache(self, ds=None, session_path=None) -> str | None:
+        """Persist ``ds._feat`` beside the session file so future reopens restore the
+        feature matrix without re-scanning the slide. Best-effort."""
+        if ds is None:
+            ds = self.ds
+        if (ds is None or getattr(ds, "source", "") == "synthetic"
+                or getattr(ds, "_feat", None) is None):
+            return None
+        sp = session_path or self._ensure_session_path()
+        if not sp:
+            return None
+        f = ds._feat
+        meta = self._feature_cache_meta(ds, f.peaks, f.tol_ppm, f.reduce)
+        return session.save_feature_cache(sp, meta, f.peaks, f.matrix)
+
+    def _try_load_feature_cache(self, ds, peak_mzs, tol_ppm, reduce,
+                                session_path=None) -> bool:
+        """Try to attach a persisted feature matrix onto ``ds._feat`` from the session's
+        feature cache. Returns True on an exact metadata + shape hit (zero disk scan)."""
+        if ds is None or not peak_mzs:
+            return False
+        sp = session_path or self._ensure_session_path()
+        if not sp:
+            return False
+        meta = self._feature_cache_meta(ds, peak_mzs, tol_ppm, reduce)
+        hit = session.load_feature_cache(sp, expected_meta=meta)
+        if hit is None:
+            return False
+        mz_arr, mat, _ = hit
+        if mat.shape != (ds.n_pixels, len(peak_mzs)) or len(mz_arr) != len(peak_mzs):
+            return False
+        from ..msi import _Features
+        ds._feat = _Features(peaks=mz_arr, matrix=mat,
+                             tol_ppm=float(tol_ppm), reduce=str(reduce))
+        return True
 
     def _save_cube_sidecar(self):
         """Persist the fast m/z cube (+ prime stats) beside the managed session once per
@@ -958,6 +1110,7 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         import os
         try:
             self._pending_session = session.load_session(path)
+            self._pending_session_path = path
         except Exception as e:
             self._on_error(
                 "Couldn't open this analysis file — it may be corrupt or not a SMILE MSI "
@@ -1061,8 +1214,45 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
             scopes = {str(n): [dict(p) for p in plist]
                       for n, plist in (data.get("feature_scopes") or {}).items()}
             peaks = data.get("peaks", [])
+            pending_sp = getattr(self, "_pending_session_path", None)
+            self._pending_session_path = None
             if peaks:
-                ds.ensure_features([p["mz"] for p in peaks], tol_ppm=self.ppm, reduce=self.reduce)
+                peak_mzs = [float(p["mz"]) for p in peaks]
+                ppm, red = self.ppm, self.reduce
+                f = getattr(ds, "_feat", None)
+                already_ok = (f is not None and f.tol_ppm == ppm and f.reduce == red
+                              and len(f.peaks) == len(peak_mzs)
+                              and np.array_equal(f.peaks, np.asarray(peak_mzs, dtype=float)))
+                if not already_ok:
+                    sp = pending_sp or self._ensure_session_path()
+                    if not self._try_load_feature_cache(ds, peak_mzs, ppm, red, session_path=sp):
+                        in_ram = (getattr(ds.store, "in_memory", False)
+                                  or getattr(ds.store, "matrix", None) is not None
+                                  or ds._dense() is not None)
+                        if in_ram:
+                            ds.ensure_features(peak_mzs, tol_ppm=ppm, reduce=red)
+                            self._save_feature_cache(ds, session_path=sp)
+                        else:
+                            meta = self._feature_cache_meta(ds, peak_mzs, ppm, red)
+
+                            def _extract_bg(progress=None, _ds=ds, _mzs=peak_mzs,
+                                            _ppm=ppm, _red=red, _sp=sp, _meta=meta):
+                                _ds.ensure_features(_mzs, tol_ppm=_ppm, reduce=_red,
+                                                    progress=progress)
+                                if _sp and getattr(_ds, "_feat", None) is not None:
+                                    session.save_feature_cache(
+                                        _sp, _meta, _ds._feat.peaks, _ds._feat.matrix)
+                                return _ds
+
+                            def _on_extracted(done_ds, _n=len(peak_mzs)):
+                                if done_ds is not self.ds:
+                                    return
+                                if self.active_mz is not None:
+                                    self.refresh_ion_image()
+                                self.statusBar().showMessage(f"Extracted {_n} features.")
+
+                            self._run(_extract_bg, on_done=_on_extracted, want_progress=True,
+                                      busy=f"Extracting {len(peak_mzs)} features…")
             if scopes:
                 self._feature_scopes = scopes
                 self._active_feature_scope = data.get("active_feature_scope")
@@ -1150,6 +1340,18 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
             self._restoring = False
             self._register_active_in_cohort()    # reflect the now-active sample in the roster
 
+    def _show_shortcuts(self):
+        from .shortcuts_dialog import ShortcutsDialog
+        dlg = getattr(self, "_shortcuts_dialog", None)
+        if dlg is None:
+            dlg = ShortcutsDialog(self)
+            self._shortcuts_dialog = dlg
+        dlg.refresh()
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
     def _show_quickstart(self):
         dlg = QtWidgets.QDialog(self)
         dlg.setWindowTitle("SMILE MSI — Quick start")
@@ -1180,12 +1382,54 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         sub.setToolTip("Light or dark theme")
         group = QtGui.QActionGroup(self)
         group.setExclusive(True)
+        self._appearance_actions = {}
         for mode in THEME_MODES:                 # ("light", "dark")
             act = sub.addAction(mode.capitalize())
             act.setCheckable(True)
             act.setChecked(mode == current)
             act.triggered.connect(lambda _checked, m=mode: self._set_appearance(m))
             group.addAction(act)
+            self._appearance_actions[mode] = act
+
+    def _current_theme_mode(self) -> str:
+        from .. import prefs
+        mode = prefs.get("theme", DEFAULT_THEME)
+        if mode not in THEME_MODES:
+            app = QtWidgets.QApplication.instance()
+            if app is not None and app.palette().color(QtGui.QPalette.Window).lightness() < 128:
+                return "dark"
+            return DEFAULT_THEME
+        return mode
+
+    def _toggle_appearance(self):
+        """One-click Dark/Light theme toggle from the top strip."""
+        cur = self._current_theme_mode()
+        nxt = "light" if cur == "dark" else "dark"
+        self._set_appearance(nxt)
+
+    def _sync_appearance_controls(self, mode: str):
+        """Keep the View ▸ Appearance checkmarks, theme toggle button, and search pill in sync."""
+        for m, act in (getattr(self, "_appearance_actions", None) or {}).items():
+            act.blockSignals(True)
+            act.setChecked(m == mode)
+            act.blockSignals(False)
+        is_dark = (mode == "dark")
+        btn = getattr(self, "b_theme_toggle", None)
+        if btn is not None:
+            btn.setText("")
+            btn.setIcon(common.icon("sun" if is_dark else "moon"))
+            tip = "Switch to light mode" if is_dark else "Switch to dark mode"
+            btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
+        if getattr(self, "b_quick_search", None) is not None:
+            t = common.theme_tokens(mode)
+            self._qs_icon.setPixmap(common.icon("find", color=t["text_muted"]).pixmap(13, 13))
+            self._qs_text.setStyleSheet(f"color: {t['text_muted']}; background: transparent;")
+            kbd_bg = "rgba(255,255,255,0.08)" if is_dark else "rgba(15,18,25,0.06)"
+            self._qs_kbd.setStyleSheet(
+                f"color: {t['text_muted']}; background: {kbd_bg};"
+                f" border: none; border-radius: 4px;"
+                f" padding: 1px 6px; font-size: 11px;")
 
     def _set_appearance(self, mode):
         """Switch the live theme and remember it for next launch."""
@@ -1194,6 +1438,7 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         set_theme(app, mode)
         retheme_open_plots(app)                  # repaint already-built pyqtgraph views
         prefs.set("theme", mode)
+        self._sync_appearance_controls(mode)
 
     def _check_for_updates(self, *, silent=False):
         """Check for updates. A **source checkout** compares against the remote
@@ -1535,18 +1780,35 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
 
     def _install_status_progress(self):
         """Progress + cancel are persistent app state → pin them to the status bar
-        (bottom-right) so they're visible from every tab without a left column."""
+        (bottom-right) so they're visible from every tab without a left column. They only
+        *appear* while a cancellable job runs: the idle status line stays quiet (no empty
+        progress track, no greyed-out Cancel)."""
         self.progress = QtWidgets.QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.progress.setMaximumWidth(170)
+        self.progress.setFixedWidth(140)
+        self.progress.setFixedHeight(4)
         self.progress.setTextVisible(False)
-        self.b_cancel = QtWidgets.QPushButton("Cancel")
+        self.b_cancel = _StatusCancelButton("Cancel", buddy=self.progress,
+                                            on_change=self._sync_status_bar_visibility)
         self.b_cancel.setEnabled(False)
         self.b_cancel.setMaximumWidth(80)
+        self.b_cancel.setProperty("ghost", True)
         self.b_cancel.clicked.connect(self._cancel_work)
-        self.statusBar().addPermanentWidget(self.progress)
-        self.statusBar().addPermanentWidget(self.b_cancel)
+        sb = self.statusBar()
+        sb.addPermanentWidget(self.progress)
+        sb.addPermanentWidget(self.b_cancel)
+        sb.setSizeGripEnabled(False)
+        sb.messageChanged.connect(lambda _m: self._sync_status_bar_visibility())
+        self.progress.setVisible(False)
+        self.b_cancel.setVisible(False)
+        self._sync_status_bar_visibility()
+
+    def _sync_status_bar_visibility(self):
+        """Show the status bar only when a message or active job needs it; stay quiet when idle."""
+        sb = self.statusBar()
+        active = bool(sb.currentMessage().strip()) or self.b_cancel.isEnabled()
+        sb.setVisible(active)
 
     # ----- on-demand setup dialogs (reused; built once, then re-shown) ----- #
     @staticmethod
@@ -2497,40 +2759,72 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         self._regroup_tabs()         # collapse the flat strip into ~9 grouped top-level tabs
         self._build_tab_strip()
 
+    def menuBar(self):  # noqa: N802 (Qt API)
+        """The menu bar lives *inside* the single-row top bar (see :meth:`_build_tab_strip`)
+        rather than in its own row. ``QMainWindow.menuBar()`` would otherwise create a fresh
+        bar and replace the top bar as the menu widget — so hand back the embedded one."""
+        mb = getattr(self, "_embedded_menubar", None)
+        if mb is not None:
+            return mb
+        return super().menuBar()
+
     def _build_tab_strip(self):
-        """Lift the tab strip out of the central column into a full-width toolbar that
-        spans above the central area *and* the right-hand dock — so all the view tabs read
-        as one clean strip instead of overflowing into scroll arrows."""
+        """One calm, single-row top bar spanning the whole window:
+
+        ``File Data View Help │ Ion image  Segmentation  Analyze  Analyses ··· [Search… ⌘K]
+        Queue ☀``
+
+        The menu bar is embedded at the left (on macOS it stays native in the system menu
+        bar and simply takes no room here), the view tabs read as flat underlined text tabs,
+        and the omnibox / queue / theme toggle pin to the right. No toolbar frame, no box
+        around the tab strip's empty space — one hairline under the whole row."""
+        top = QtWidgets.QWidget()
+        top.setObjectName("topBar")
+        top.setProperty("ghostZone", True)
+        top.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+        top.setFixedHeight(40)
+        row = QtWidgets.QHBoxLayout(top)
+        row.setContentsMargins(6, 0, 8, 0)
+        row.setSpacing(4)
+        self._top_bar = top
+        # embedded menu bar (native on macOS → hidden here, the row starts with the tabs)
+        self._embedded_menubar = QtWidgets.QMenuBar(top)
+        self._embedded_menubar.setObjectName("topMenuBar")
+        self._embedded_menubar.setSizePolicy(QtWidgets.QSizePolicy.Maximum,
+                                             QtWidgets.QSizePolicy.Preferred)
+        row.addWidget(self._embedded_menubar, 0, QtCore.Qt.AlignVCenter)
+        self._top_divider = QtWidgets.QLabel()
+        self._top_divider.setObjectName("topBarDivider")
+        self._top_divider.setFixedSize(1, 18)
+        row.addSpacing(4)
+        row.addWidget(self._top_divider, 0, QtCore.Qt.AlignVCenter)
+        row.addSpacing(6)
+
         self.tab_strip = QtWidgets.QTabBar()
+        self.tab_strip.setObjectName("viewTabStrip")
         self.tab_strip.setDocumentMode(True)          # flatter, modern tab look
+        self.tab_strip.setDrawBase(False)             # no base line → no stray box/rule
         self.tab_strip.setExpanding(False)            # tabs take natural width, left-aligned
         self.tab_strip.setUsesScrollButtons(False)    # scroll the whole strip, no arrow paging
         self.tab_strip.setElideMode(QtCore.Qt.ElideNone)
-        # Wrap the strip in a scroll area: when the window is too narrow to show every tab,
-        # the strip scrolls sideways (two-finger swipe) and the » overflow button jumps to
-        # any off-screen tab. usesScrollButtons(False) keeps the bar's minimum width = all
-        # tabs, so the scroll range grows exactly when tabs don't fit.
-        #
-        # Both scrollbars are forced OFF: a *visible* horizontal scrollbar here is a macOS
-        # overlay that paints ON TOP of the tab strip (which is pinned to a fixed height
-        # with no room below it) — that read as ghosted/clipped tabs with a stray grey bar
-        # across them. The » button + swipe cover scrolling without it; _sync_tab_overflow
-        # still keys off the scrollbar's range, which updates even while the bar is hidden.
+        # Wrap the strip in a frameless, transparent scroll area: when the window is too
+        # narrow to show every tab the » overflow button jumps to any off-screen tab. Both
+        # scrollbars stay OFF (a macOS overlay bar would paint over the tabs).
         self.tab_scroll = QtWidgets.QScrollArea()
+        self.tab_scroll.setObjectName("viewTabScroll")
         self.tab_scroll.setWidget(self.tab_strip)
         self.tab_scroll.setWidgetResizable(True)
         self.tab_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.tab_scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.tab_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        tb = QtWidgets.QToolBar("View")
-        tb.setObjectName("view_tab_strip")
-        tb.setMovable(False)
-        tb.setFloatable(False)
-        tb.setStyleSheet("QToolBar { border: 0px; padding: 0px; spacing: 0px; }")
-        tb.addWidget(self.tab_scroll)
-        # Overflow menu: a » button at the right edge, shown only when tabs don't all fit.
-        # It drops down the views that are currently off-screen — one click jumps to any of
-        # them (and scrolls it into view), so a small screen never hides a tab behind a swipe.
+        self.tab_scroll.setStyleSheet(
+            "QScrollArea#viewTabScroll, QScrollArea#viewTabScroll > QWidget,"
+            " QScrollArea#viewTabScroll > QWidget > QWidget"
+            " { background: transparent; border: none; }")
+        self.tab_scroll.viewport().setAutoFillBackground(False)
+        self.tab_strip.setAutoFillBackground(False)
+        row.addWidget(self.tab_scroll, 1)
+        # Overflow menu: a » button, shown only when tabs don't all fit.
         self.tab_overflow = QtWidgets.QToolButton()
         self.tab_overflow.setIcon(common.icon("overflow"))
         self.tab_overflow.setText("")
@@ -2541,15 +2835,16 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         of_menu = QtWidgets.QMenu(self.tab_overflow)
         of_menu.aboutToShow.connect(self._populate_tab_overflow)
         self.tab_overflow.setMenu(of_menu)
-        # addWidget wraps the button in a QWidgetAction; toolbar visibility must be driven
-        # through THAT action — button.setVisible(False) alone won't hide it (it'd sit there
-        # as dead clutter), which is the bug that left » showing when every tab already fit.
-        self._tab_overflow_action = tb.addWidget(self.tab_overflow)
-        self._tab_overflow_action.setVisible(False)
-        # Queue button, pinned to the right end of the strip: a spacer eats the slack so it
-        # sits beside the view tabs with a live "(N queued)" badge.
-        self._build_queue_button(tb)
-        self.addToolBar(QtCore.Qt.TopToolBarArea, tb)
+        self.tab_overflow.setVisible(False)
+        self._tab_overflow_action = None              # (legacy: was a QToolBar action)
+        row.addWidget(self.tab_overflow)
+        row.addSpacing(6)
+        # Omnibox (⌘K) · Queue · theme toggle — pinned right
+        self._build_quick_search_button(row)
+        self._build_queue_button(row)
+        self._build_theme_toggle_button(row)
+        self._sync_appearance_controls(self._current_theme_mode())
+        self.setMenuWidget(top)
         self.tabs.attach_strip(self.tab_strip)
         # Opening the Region-comparison tab after changing the active ion elsewhere should
         # show that ion, not whatever was last picked inside the tab (_sync_cmp_active no-ops
@@ -2559,10 +2854,7 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         # likewise the ROI-stats ROC curve follows the active ion when that tab opens.
         self.tabs.currentChanged.connect(
             lambda _i: self._sync_stats_active(getattr(self, "active_mz", None)))
-        # pin the strip's height now that it holds tabs (an empty bar reports too short).
-        # No scrollbar is shown anymore, so the viewport gets the full height — +2 is just
-        # breathing room so descenders in the tab text aren't clipped.
-        self.tab_scroll.setFixedHeight(self.tab_strip.sizeHint().height() + 2)
+        self.tab_scroll.setFixedHeight(40)
         # Anchor the strip at the left so 'Ion image' (tab 0) is ALWAYS visible: eat wheel
         # events (no swipe-scroll) and snap any stray scroll back to 0. Overflow therefore
         # only ever happens on the right, where the » menu reaches the off-screen tabs.
@@ -2570,28 +2862,75 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         self.tab_scroll.viewport().installEventFilter(self._tab_nowheel)
         hbar = self.tab_scroll.horizontalScrollBar()
         hbar.valueChanged.connect(lambda v: v and hbar.setValue(0))
-        # show/hide the » button as overflow appears/disappears (range changes on resize)
         self.tab_scroll.horizontalScrollBar().rangeChanged.connect(self._sync_tab_overflow)
-        # rangeChanged drives every later resize, but the scroll range isn't known until the
-        # window has laid out — so the build-time call below sees max=0 and wrongly hides ».
-        # Defer one more sync to the next event-loop turn (post-show) to fix the initial state.
         self._sync_tab_overflow()
+        self._sync_top_divider()
         QtCore.QTimer.singleShot(0, self._sync_tab_overflow)
+        QtCore.QTimer.singleShot(0, self._sync_top_divider)
 
-    def _build_queue_button(self, tb):
-        """Add the 'Queue (N)' button to the view-tab toolbar and its dockable job panel."""
+    def _sync_top_divider(self):
+        """Hide the menu|tabs vertical hairline when macOS takes the menu bar natively."""
+        div = getattr(self, "_top_divider", None)
+        mb = getattr(self, "_embedded_menubar", None)
+        if div is None or mb is None:
+            return
+        native_hidden = mb.isNativeMenuBar() and (mb.sizeHint().width() <= 0 or mb.height() <= 0)
+        div.setVisible(not native_hidden)
+
+    def _build_quick_search_button(self, row):
+        """The 'Search…  ⌘K' omnibox pill: a calm input-shaped button (icon · placeholder ·
+        key-cap chip) that opens the command palette."""
+        sc_text = QtGui.QKeySequence("Ctrl+K").toString(QtGui.QKeySequence.NativeText)
+        self.b_quick_search = QtWidgets.QToolButton()
+        self.b_quick_search.setObjectName("quickSearchBtn")
+        self.b_quick_search.setFixedSize(232, 28)
+        self.b_quick_search.setToolTip(
+            f"Command palette — jump to any view, analysis, ion, region, or command ({sc_text})"
+        )
+        self.b_quick_search.setAccessibleName("Quick search command palette")
+        self.b_quick_search.setCursor(QtCore.Qt.PointingHandCursor)
+        self.b_quick_search.clicked.connect(self.open_command_palette)
+        inner = QtWidgets.QHBoxLayout(self.b_quick_search)
+        inner.setContentsMargins(9, 0, 5, 0)
+        inner.setSpacing(7)
+        self._qs_icon = QtWidgets.QLabel()
+        self._qs_icon.setFixedSize(13, 13)
+        self._qs_text = QtWidgets.QLabel("Search…")
+        self._qs_kbd = QtWidgets.QLabel(sc_text)
+        self._qs_kbd.setObjectName("qsKbd")
+        for lbl in (self._qs_icon, self._qs_text, self._qs_kbd):
+            lbl.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        inner.addWidget(self._qs_icon)
+        inner.addWidget(self._qs_text)
+        inner.addStretch(1)
+        inner.addWidget(self._qs_kbd)
+        row.addWidget(self.b_quick_search, 0, QtCore.Qt.AlignVCenter)
+
+    def _build_theme_toggle_button(self, row):
+        """One-click Dark/Light theme toggle (sun / moon glyph) at the far right."""
+        self.b_theme_toggle = QtWidgets.QToolButton()
+        self.b_theme_toggle.setObjectName("themeToggleBtn")
+        self.b_theme_toggle.setAutoRaise(True)
+        self.b_theme_toggle.setIconSize(QtCore.QSize(15, 15))
+        self.b_theme_toggle.setFixedSize(30, 28)
+        self.b_theme_toggle.setCursor(QtCore.Qt.PointingHandCursor)
+        self.b_theme_toggle.clicked.connect(self._toggle_appearance)
+        row.addWidget(self.b_theme_toggle, 0, QtCore.Qt.AlignVCenter)
+
+    def _build_queue_button(self, row):
+        """Add the 'Queue (N)' ghost button to the top bar and its dockable job panel."""
         from .jobqueue import JobQueuePanel
-        # No separate spacer here: tab_scroll (a QScrollArea) is already horizontally
-        # Expanding by default. A second Expanding widget in the same toolbar splits the
-        # slack between the two, so the tab strip only ever claimed ~half the bar and
-        # tripped the » overflow well before it needed to. tab_scroll alone now grows to
-        # fill everything up to this button.
         self.b_queue = QtWidgets.QToolButton()
+        self.b_queue.setObjectName("queueBtn")
         self.b_queue.setText("Queue")
+        self.b_queue.setIcon(common.icon("queue"))
+        self.b_queue.setIconSize(QtCore.QSize(13, 13))
+        self.b_queue.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.b_queue.setFixedHeight(28)
         self.b_queue.setToolTip("Show queued and running analyses")
         self.b_queue.setAutoRaise(True)
         self.b_queue.clicked.connect(self._toggle_queue_panel)
-        tb.addWidget(self.b_queue)
+        row.addWidget(self.b_queue, 0, QtCore.Qt.AlignVCenter)
 
         self._queue_panel = JobQueuePanel(self.jobs, self._cancel_job)
         self._queue_dock = QtWidgets.QDockWidget("Analysis queue", self)
@@ -2625,12 +2964,12 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         (some tabs scrolled off the right). Measured from the live widths rather than the
         scrollbar's range, which can lag a widen-resize and leave » stuck on when every
         tab already fits."""
-        act = getattr(self, "_tab_overflow_action", None)
+        btn = getattr(self, "tab_overflow", None)
         strip = getattr(self, "tab_strip", None)
         scroll = getattr(self, "tab_scroll", None)
-        if act is None or strip is None or scroll is None:
+        if btn is None or strip is None or scroll is None:
             return
-        act.setVisible(strip.sizeHint().width() > scroll.viewport().width() + 1)
+        btn.setVisible(strip.sizeHint().width() > scroll.viewport().width() + 1)
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
@@ -2638,6 +2977,45 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
         # layout settles (deferred so viewport().width() reflects the new size).
         if hasattr(self, "tab_overflow"):
             QtCore.QTimer.singleShot(0, self._sync_tab_overflow)
+
+    _DROP_IMZML_EXTS = (".imzml",)
+    _DROP_TABLE_EXTS = (".csv", ".tsv", ".txt")
+    _DROP_SESSION_EXTS = (".json",)
+
+    @classmethod
+    def _droppable_paths(cls, mime_data) -> list[str]:
+        if mime_data is None or not mime_data.hasUrls():
+            return []
+        exts = cls._DROP_IMZML_EXTS + cls._DROP_TABLE_EXTS + cls._DROP_SESSION_EXTS
+        paths: list[str] = []
+        for url in mime_data.urls():
+            if not url.isLocalFile():
+                continue
+            local = url.toLocalFile()
+            if local and local.lower().endswith(exts):
+                paths.append(local)
+        return paths
+
+    def dragEnterEvent(self, event):  # noqa: N802
+        if self._droppable_paths(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):  # noqa: N802
+        paths = self._droppable_paths(event.mimeData())
+        if not paths:
+            event.ignore()
+            return
+        path = paths[0]
+        low = path.lower()
+        event.acceptProposedAction()
+        if low.endswith(self._DROP_IMZML_EXTS):
+            self._load_path(path)
+        elif low.endswith(self._DROP_TABLE_EXTS):
+            self._load_table_path(path)
+        elif low.endswith(self._DROP_SESSION_EXTS):
+            self._open_session_path(path)
 
     def _populate_tab_overflow(self):
         """Fill the » menu on-demand with the tabs that aren't fully visible right now —
@@ -3266,6 +3644,7 @@ class MainWindow(AuditMixin, ScopeMixin, IonTabMixin, FeaturesTabMixin, SegmentT
             if not sp or not os.path.exists(sp):
                 return False
             self._pending_session = session.load_session(sp)
+            self._pending_session_path = sp
         except Exception:  # noqa: BLE001 — a bad/locked file must never block opening the slide
             import traceback
             traceback.print_exc()

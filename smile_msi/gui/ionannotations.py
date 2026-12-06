@@ -24,17 +24,17 @@ from .. import annotations as annot
 # px layout (screen-fixed, so text stays readable at any zoom)
 _FONT_LABEL = 11
 _FONT_SMALL = 9
-_BAR_W = 92
-_BAR_H = 11
+_BAR_W = 136
+_BAR_H = 10
 _CHECK_W = 13
-_GAP_LABEL = 8
+_GAP_LABEL = 10
 _GAP_CHECK = 4
 _GAP_TRAIL = 6
-_TRAIL_W = 40
-_UNDER_H = 14
-_ROW_GAP = 11
-_MARGIN = 14
-LEGEND_GAP_PX = 12
+_TRAIL_W = 0
+_UNDER_H = 13
+_ROW_GAP = 8
+_MARGIN = 10
+LEGEND_GAP_PX = 16
 _WHITE = QtGui.QColor("#f2f4f8")        # primary ink on a dark backing
 _DIM = QtGui.QColor("#cfd6e0")          # secondary ink (lo/hi, overflow) on a dark backing
 _INK_DARK = QtGui.QColor("#101418")     # primary ink on a light backing
@@ -52,6 +52,9 @@ class IonAnnotations(QtCore.QObject):
         self.w = _OverlayWidget(self)
         self._fit()
         self.gv.installEventFilter(self)
+        vp = self.gv.viewport()
+        if vp is not None:
+            vp.installEventFilter(self)
         try:
             self.vb.sigRangeChanged.connect(lambda *_: self.w.update())
         except Exception:  # noqa: BLE001
@@ -93,14 +96,24 @@ class IonAnnotations(QtCore.QObject):
 
     # ----- internals ------------------------------------------------------- #
     def eventFilter(self, obj, ev):
-        if obj is self.gv and ev.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Move,
-                                            QtCore.QEvent.Show):
-            self._fit()
+        try:
+            vp = self.gv.viewport()
+            if obj in (self.gv, vp) and ev.type() in (QtCore.QEvent.Resize, QtCore.QEvent.Move,
+                                                      QtCore.QEvent.Show):
+                self._fit()
+        except RuntimeError:
+            pass
         return False
 
     def _fit(self):
-        self.w.setGeometry(self.gv.viewport().geometry())
-        self.w.raise_()
+        try:
+            vp = self.gv.viewport()
+            if vp is not None:
+                self.w.setGeometry(vp.geometry())
+                self.w.raise_()
+                self.w.update()
+        except RuntimeError:
+            pass
 
     def legend_height(self):
         if not self.rows or not self.w.isVisible():
@@ -236,10 +249,9 @@ class _OverlayWidget(QtWidgets.QWidget):
                                          name=r.get("name", ""), override=r.get("override"),
                                          mode=o.label_mode) for r in rows]
         label_w = max((fm.horizontalAdvance(s) for s in labels), default=60.0)
-        has_trail = any(r.get("peak") for r in rows)
-        trail_w = _TRAIL_W if has_trail else 0.0
-        block_w = label_w + _GAP_LABEL + _CHECK_W + _GAP_CHECK + _BAR_W + \
-            (_GAP_TRAIL + trail_w if trail_w else 0.0)
+        has_check = any(r.get("checker") is True for r in rows)
+        check_span = (_CHECK_W + _GAP_CHECK) if has_check else 0.0
+        block_w = label_w + _GAP_LABEL + check_span + _BAR_W
         row_pitch = _BAR_H + _UNDER_H + _ROW_GAP
         block_h = row_pitch * len(rows)
 
@@ -250,31 +262,28 @@ class _OverlayWidget(QtWidgets.QWidget):
 
         label_right = x0 + label_w
         check_x = label_right + _GAP_LABEL
-        bar_x = check_x + _CHECK_W + _GAP_CHECK
-        trail_x = bar_x + _BAR_W + _GAP_TRAIL
+        bar_x = check_x + check_span
 
         for i, (r, s) in enumerate(zip(rows, labels)):
             bar_top = y0 + i * row_pitch
             bar = QtCore.QRectF(bar_x, bar_top, _BAR_W, _BAR_H)
             # label (right-aligned, vertically centred on the bar)
-            lab_rect = QtCore.QRectF(x0, bar_top - 2, label_w, _BAR_H + 4)
+            # +8px vertical room so bold "ppm" descenders never clip
+            lab_rect = QtCore.QRectF(x0, bar_top - 4, label_w + 2, _BAR_H + 8)
             self._text(p, lab_rect, int(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter),
                        s, font=f_lab)
             o._label_rects.append((QtCore.QRectF(lab_rect), r.get("mz")))
-            # checkerboard
-            if r.get("checker", True):
+            # optional checkerboard (omitted by default for clean single-ion gradient bars)
+            if r.get("checker") is True:
                 _checker(p, QtCore.QRectF(check_x, bar_top, _CHECK_W, _BAR_H))
-            # gradient bar, hairline border tinted to contrast with the backing
-            p.fillRect(bar, _gradient_for(bar, color=r.get("color"), cmap=r.get("cmap")))
+            # crisp rounded gradient bar with subtle hairline border
+            path = QtGui.QPainterPath()
+            path.addRoundedRect(bar, 2.5, 2.5)
+            p.fillPath(path, _gradient_for(bar, color=r.get("color"), cmap=r.get("cmap")))
             edge = QtGui.QColor(_INK_DARK if self._bg_is_light(bar) else _WHITE)
-            edge.setAlpha(70)
+            edge.setAlpha(75)
             p.setPen(QtGui.QPen(edge, 0.8))
-            p.drawRect(bar)
-            # trailing relative-max %
-            if r.get("peak"):
-                tr = QtCore.QRectF(trail_x, bar_top - 2, trail_w, _BAR_H + 4)
-                self._text(p, tr, int(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter),
-                           f"{float(r['peak']):.0f}%", font=f_sm)
+            p.drawPath(path)
             # lo / hi under the bar ends
             under = QtCore.QRectF(bar_x, bar_top + _BAR_H, _BAR_W, _UNDER_H)
             if r.get("lo") is not None:

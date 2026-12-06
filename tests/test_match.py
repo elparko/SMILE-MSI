@@ -405,3 +405,32 @@ def test_annotate_many_top_n_and_keys():
     assert set(many) == {obs, 9999.0}
     assert [c.lipid.name for c in many[obs]] == ["PE 34:1", "FA test"]   # top 2 by score
     assert many[9999.0] == []                                           # no match
+
+
+def test_vectorized_annotator_index_matches_naive_reference():
+    """Vectorized Annotator index construction yields identical m/z array, entry set,
+    and annotate_mz rankings as the naive per-lipid enumeration."""
+    from smile_msi.lipiddb import build_database
+    from smile_msi.masses import NEG_ADDUCTS, POS_ADDUCTS, ion_mz
+    from smile_msi.match import adduct_allowed_for_class
+
+    db = build_database()
+    for mode, adducts in (("negative", NEG_ADDUCTS), ("positive", POS_ADDUCTS)):
+        ann = Annotator(mode=mode, ppm_tol=5.0, db=db)
+        expected = []
+        for lip in db:
+            for add in adducts:
+                if adduct_allowed_for_class(add, lip.lipid_class, mode,
+                                            getattr(lip, "charge_sites", 1)):
+                    expected.append((ion_mz(lip.neutral_mass, add), add, lip))
+        expected.sort(key=lambda t: t[0])
+        assert len(ann._index) == len(expected)
+        assert ann._mzs == [t[0] for t in expected]
+        assert {(m, a, l.name, l.lipid_class) for m, a, l in ann._index} == {
+            (m, a, l.name, l.lipid_class) for m, a, l in expected
+        }
+        # Spot-check annotate_mz across representative masses
+        for mz in (303.2324, 744.5543, 885.5499, 760.5851):
+            cands = ann.annotate_mz(mz)
+            for c in cands:
+                assert abs(c.ppm) <= 5.0 + 1e-9

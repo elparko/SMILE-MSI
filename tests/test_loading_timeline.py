@@ -68,13 +68,13 @@ def test_loading_window_without_stages_back_compat(app):
 # --- Workstream D: re-prime reports progress + stage on the slow path --------- #
 
 def test_reprime_with_preprocessing_reports_progress_and_stage(app):
-    """set_preprocessing clears the prime cache and, with transforms active, ``_dense()``
-    returns None, forcing the slow per-pixel streaming prime. That path must still emit a
+    """set_preprocessing clears the prime cache and, with an axis-shifting transform active,
+    ``_dense()`` returns None, forcing the streaming prime. That path must still emit a
     moving, completing bar and a stage — the fix for the silent preprocessing hang."""
     ds = make_synthetic(width=20, height=16)     # 320 px > the 256-pixel progress stride
     ds.to_ram(); ds.prime()
-    ds.set_preprocessing([lambda mz, inten: (mz, inten)])
-    assert ds._dense() is None                   # transforms force the streaming path
+    ds.set_preprocessing([lambda mz, inten: (mz + 0.001, inten)])
+    assert ds._dense() is None                   # axis-shifting transforms force the streaming path
 
     def reprime(progress=None, stage=None):      # mirrors MainWindow.apply_preprocessing
         if stage:

@@ -13,19 +13,52 @@ pipeline and attach it with :meth:`MSIDataset.set_preprocessing`::
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
+
+try:
+    from numba import njit as _njit
+    _HAS_NUMBA = True
+except ImportError:  # pragma: no cover - optional acceleration
+    _HAS_NUMBA = False
+
+    def _njit(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
+        return lambda fn: fn
 
 
 # --------------------------------------------------------------------------- #
 # Baseline correction
 # --------------------------------------------------------------------------- #
-def _snip(y: np.ndarray, iterations: int) -> np.ndarray:
-    """SNIP baseline estimate (statistics-sensitive non-linear iterative peak
-    clipping) on the LLS-transformed signal — the standard MS baseline method.
+@_njit(nogil=True)
+def _snip_nb(y: np.ndarray, iterations: int) -> np.ndarray:
+    n = y.shape[0]
+    v = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        yi = y[i]
+        if yi < 0.0:
+            yi = 0.0
+        v[i] = math.log(math.log(math.sqrt(yi + 1.0) + 1.0) + 1.0)
+    tmp = np.empty(n, dtype=np.float64)
+    for p in range(1, iterations + 1):
+        if n - 2 * p <= 0:
+            break
+        for i in range(p, n - p):
+            b = 0.5 * (v[i - p] + v[i + p])
+            vi = v[i]
+            tmp[i] = b if b < vi else vi
+        for i in range(p, n - p):
+            v[i] = tmp[i]
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        val = (math.exp(math.exp(v[i]) - 1.0) - 1.0) ** 2 - 1.0
+        out[i] = val if val > 0.0 else 0.0
+    return out
 
-    Refs: Ryan et al. (1988), doi:10.1016/0168-583X(88)90063-8; LLS operator —
-    Morháč & Matoušek (2008), doi:10.1366/000370208783412762.
-    """
+
+def _snip_py(y: np.ndarray, iterations: int) -> np.ndarray:
     v = np.log(np.log(np.sqrt(np.clip(y, 0, None) + 1) + 1) + 1)
     n = len(v)
     for p in range(1, iterations + 1):
@@ -36,6 +69,19 @@ def _snip(y: np.ndarray, iterations: int) -> np.ndarray:
         v[p:n - p] = np.minimum(a, b)
     base = (np.exp(np.exp(v) - 1) - 1) ** 2 - 1
     return np.clip(base, 0, None)
+
+
+def _snip(y: np.ndarray, iterations: int) -> np.ndarray:
+    """SNIP baseline estimate (statistics-sensitive non-linear iterative peak
+    clipping) on the LLS-transformed signal — the standard MS baseline method.
+
+    Refs: Ryan et al. (1988), doi:10.1016/0168-583X(88)90063-8; LLS operator —
+    Morháč & Matoušek (2008), doi:10.1366/000370208783412762.
+    """
+    arr = np.ascontiguousarray(y, dtype=np.float64)
+    if _HAS_NUMBA:
+        return _snip_nb(arr, int(iterations))
+    return _snip_py(arr, int(iterations))
 
 
 def baseline_snip(iterations: int = 40):
@@ -74,21 +120,47 @@ def _cross(x, y, o, a, b) -> float:
     return (x[a] - x[o]) * (y[b] - y[o]) - (y[a] - y[o]) * (x[b] - x[o])
 
 
+@_njit(nogil=True)
+def _lower_hull_indices_nb(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    n = x.shape[0]
+    hull = np.empty(n, dtype=np.int64)
+    k = 0
+    for i in range(n):
+        xi = x[i]
+        yi = y[i]
+        while k >= 2:
+            o = hull[k - 2]
+            a = hull[k - 1]
+            cross = (x[a] - x[o]) * (yi - y[o]) - (y[a] - y[o]) * (xi - x[o])
+            if cross <= 0.0:
+                k -= 1
+            else:
+                break
+        hull[k] = i
+        k += 1
+    return hull[:k]
+
+
+def _lower_hull_indices_py(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    hull = []
+    for i in range(len(y)):
+        while len(hull) >= 2 and _cross(x, y, hull[-2], hull[-1], i) <= 0:
+            hull.pop()
+        hull.append(i)
+    return np.asarray(hull, dtype=np.int64)
+
+
 def baseline_hull():
     """Convex-hull baseline (Cardinal ``hull``): the lower convex hull of the spectrum,
     interpolated across the m/z axis and subtracted — a parameter-free estimate of a
     broad, monotone background."""
     def f(mz, inten):
-        x = np.asarray(mz, float)
-        y = np.asarray(inten, float)
+        x = np.ascontiguousarray(mz, dtype=np.float64)
+        y = np.ascontiguousarray(inten, dtype=np.float64)
         n = len(y)
         if n < 3:
             return mz, np.clip(y, 0, None)
-        hull = []
-        for i in range(n):
-            while len(hull) >= 2 and _cross(x, y, hull[-2], hull[-1], i) <= 0:
-                hull.pop()
-            hull.append(i)
+        hull = _lower_hull_indices_nb(x, y) if _HAS_NUMBA else _lower_hull_indices_py(x, y)
         base = np.interp(x, x[hull], y[hull])
         return mz, np.clip(y - base, 0, None)
     return f
@@ -146,13 +218,48 @@ def smooth(method: str = "gaussian", **kw):
 # --------------------------------------------------------------------------- #
 # m/z recalibration (lock-mass alignment)
 # --------------------------------------------------------------------------- #
-def recalibrate(reference_mzs, tol_ppm: float = 200.0):
+def _is_centroid_spectrum(mz: np.ndarray, inten: np.ndarray) -> bool:
+    """Detect whether a single spectrum is centroided (sparse peak list) vs a
+    continuous/profile grid.
+
+    Profile spectra sit on a dense, nearly regular m/z grid so resampling intensities
+    back onto the original axis preserves the shared axis and peak shapes. Centroid
+    spectra store isolated peak m/z coordinates separated by wide/irregular gaps —
+    interpolating intensities across those gaps smears unrelated peaks and drops the
+    boundary peak."""
+    n = mz.size
+    if n < 8:
+        return True
+    diffs = np.diff(mz)
+    pos = diffs[diffs > 0]
+    if pos.size == 0:
+        return True
+    med_step = float(np.median(pos))
+    # A uniform grid of >=32 points with step <= 1 Da is a continuous/profile axis
+    if n >= 32 and med_step <= 1.0 and float(pos.max()) <= 1.05 * float(pos.min()):
+        return False
+    base = np.maximum(mz[:-1][diffs > 0], 1e-6)
+    gaps_ppm = (pos / base) * 1e6
+    med_ppm = float(np.median(gaps_ppm))
+    if med_ppm > 150.0:
+        return True
+    nz_frac = float(np.count_nonzero(inten > 0)) / n
+    if nz_frac > 0.8 and float(np.percentile(gaps_ppm, 90)) > 5.0 * max(med_ppm, 1e-9):
+        return True
+    return False
+
+
+def recalibrate(reference_mzs, tol_ppm: float = 200.0, centroided: bool | None = None):
     """Align each spectrum to known reference m/z (lock masses).
 
     For each reference, the nearest local-max within ``tol_ppm`` gives an observed
-    m/z; the median ppm offset across references is removed and the intensities are
-    resampled back onto the original axis (so the shared axis is preserved). Falls
-    back to a no-op for spectra where no references are found.
+    m/z; the median ppm offset across references is removed. For **continuous/profile**
+    spectra, intensities are resampled back onto the original axis (preserving the
+    shared axis). For **centroid** spectra (when ``centroided=True``, or auto-detected
+    when ``centroided=None``), the m/z coordinates themselves are shifted directly
+    (``mz_cal = mz / (1 + shift)``) and intensities are kept verbatim — avoiding
+    interpolating across unrelated peaks or zeroing the boundary peak. Falls back to
+    a no-op for spectra where no references are found.
     """
     refs = np.asarray(reference_mzs, dtype=float)
 
@@ -171,12 +278,15 @@ def recalibrate(reference_mzs, tol_ppm: float = 200.0):
             return mz, inten
         shift = float(np.median(shifts))              # observed = true*(1+shift)
         mz_cal = mz / (1.0 + shift)                   # map observed back to true
+        is_cent = centroided if centroided is not None else _is_centroid_spectrum(mz, inten)
+        if is_cent:
+            return mz_cal, inten
         return mz, np.interp(mz, mz_cal, inten, left=0.0, right=0.0)
     return f
 
 
 def recalibrate_regions(specs, default_refs=None, default_tol_ppm: float = 200.0,
-                        n_pixels: int | None = None):
+                        n_pixels: int | None = None, centroided: bool | None = None):
     """Lock-mass recalibration with a **different reference set per region** — for a slide
     carrying several samples in different embedding media, where each medium drifts by its
     own constant ppm offset and one slide-wide lock mass splits the difference.
@@ -196,9 +306,10 @@ def recalibrate_regions(specs, default_refs=None, default_tol_ppm: float = 200.0
         m = np.asarray(mask, dtype=bool)
         if refs is None or len(refs) == 0 or not m.any():
             continue
-        fns.append(recalibrate(refs, float(tol)))
+        fns.append(recalibrate(refs, float(tol), centroided=centroided))
         masks.append(m)
-    fallback = recalibrate(default_refs, float(default_tol_ppm)) if default_refs else None
+    fallback = (recalibrate(default_refs, float(default_tol_ppm), centroided=centroided)
+                if default_refs else None)
     if not fns:
         return fallback if fallback is not None else (lambda mz, inten: (mz, inten))
 
@@ -295,9 +406,10 @@ def build_pipeline(config: dict, masks: dict | None = None):
         specs = [s for s in specs if s[0] is not None and s[1]]
         if specs:
             steps.append(recalibrate_regions(specs, rc.get("refs"), tol,
-                                             n_pixels=rc.get("n_pixels")))
+                                             n_pixels=rc.get("n_pixels"),
+                                             centroided=rc.get("centroided")))
         elif rc.get("refs"):
-            steps.append(recalibrate(rc["refs"], tol))
+            steps.append(recalibrate(rc["refs"], tol, centroided=rc.get("centroided")))
     nm = config.get("normalize")
     if nm == "vector":
         steps.append(normalize_vector())

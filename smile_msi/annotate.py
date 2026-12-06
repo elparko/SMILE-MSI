@@ -115,7 +115,7 @@ def _companion_bonus(ds, mz, adduct, mode, peak_sorted, match_ppm, image_ppm, no
     return weight * max(0.0, r) if r == r else 0.0
 
 
-def _candidate_iso(ds, cand, image_ppm, norm, iso_cache):
+def _candidate_iso(ds, cand, image_ppm, norm, iso_cache, img_cache=None):
     """Image isotope scores (:func:`isotopes.isotope_scores`) for one candidate, keyed so
     the result is shared with :func:`estimate_fdr` via ``iso_cache``. Empty-formula
     candidates can't be scored — return the neutral/blank dict."""
@@ -126,12 +126,13 @@ def _candidate_iso(ds, cand, image_ppm, norm, iso_cache):
     pat = isotopes.theoretical_isotope_pattern(formula, cand.adduct, n_peaks=3)
     return isotopes.isotope_scores(
         ds, pat, tol_ppm=image_ppm, norm=norm, cache=iso_cache,
-        key=isotopes._iso_key(formula, cand.adduct, cand.mz, image_ppm, norm))
+        key=isotopes._iso_key(formula, cand.adduct, cand.mz, image_ppm, norm),
+        img_cache=img_cache)
 
 
 def _rerank_by_msm(ds, cands, match_ppm, image_ppm, norm, iso_cache, k=RERANK_TOPK, *,
                    mode=None, peak_sorted=None, companion_cache=None,
-                   companion_weight=COMPANION_WEIGHT):
+                   companion_weight=COMPANION_WEIGHT, img_cache=None):
     """Re-rank the top-``k`` mass+prior candidates by their **MSM** score
     (mass x spectral-isotope x spatial-isotope) so a runner-up the priors ranked below the
     winner can be promoted when the image evidence decisively supports it (METASPACE's
@@ -147,7 +148,7 @@ def _rerank_by_msm(ds, cands, match_ppm, image_ppm, norm, iso_cache, k=RERANK_TO
     head = cands[:k]
     scored = []
     for c in head:
-        iso = _candidate_iso(ds, c, image_ppm, norm, iso_cache)
+        iso = _candidate_iso(ds, c, image_ppm, norm, iso_cache, img_cache=img_cache)
         msm = _msm(_mass_score(c.ppm, match_ppm), iso.get("spectral", float("nan")),
                    iso.get("spatial", float("nan")))
         if mode is not None:
@@ -161,15 +162,29 @@ def _rerank_by_msm(ds, cands, match_ppm, image_ppm, norm, iso_cache, k=RERANK_TO
     return reordered, scored[order[0]][2]
 
 
-def _isotope_parent(mz, peak_mzs, tol_ppm: float = 20.0, max_iso: int = 2):
+def _isotope_parent(mz, peak_mzs, tol_ppm: float = 20.0, max_iso: int = 2,
+                    *, sorted_peaks: bool = False):
     """``"M+n isotopologue of <m/z>"`` for a peak :func:`isotopes.deisotope` flagged as a
     satellite — the peak ``n`` ¹³C steps below it — or ``""`` when none is in the list."""
     arr = np.asarray(peak_mzs, float)
+    if not arr.size:
+        return ""
+    if not sorted_peaks and arr.size > 1:
+        arr = np.sort(arr)
+    win = mz * tol_ppm / 1e6
     for n in range(1, max_iso + 1):
-        d = np.abs(arr - (mz - n * isotopes.DELTA_C13))
-        j = int(np.argmin(d)) if d.size else -1
-        if j >= 0 and d[j] <= mz * tol_ppm / 1e6:
-            return f"M+{n} isotopologue of {arr[j]:.4f}"
+        target = mz - n * isotopes.DELTA_C13
+        pos = int(np.searchsorted(arr, target, side="left"))
+        best_j = -1
+        best_d = win + 1.0
+        for cand_j in (pos - 1, pos):
+            if 0 <= cand_j < arr.size:
+                d = abs(float(arr[cand_j]) - target)
+                if d <= win and d < best_d:
+                    best_d = d
+                    best_j = cand_j
+        if best_j >= 0:
+            return f"M+{n} isotopologue of {arr[best_j]:.4f}"
     return ""
 
 
@@ -271,7 +286,9 @@ def build_feature_list(ds, peaks, mode: str = "negative", match_ppm: float = 5.0
     # pair-correlation cache per build. In-source fragment flags come after the loop: the
     # class-specific losses need every parent peak's winning class.
     peak_sorted = np.sort(np.asarray(peak_mzs, float))
+    peak_mzs_q_sorted = np.sort(np.asarray(peak_mzs_q, float)) if offset_ppm else peak_sorted
     comp_cache = {}
+    img_cache = {} if ds is not None else None
     rows = []
     for p in peaks:
         mz = float(p["mz"]) if isinstance(p, dict) else float(p)
@@ -284,7 +301,7 @@ def build_feature_list(ds, peaks, mode: str = "negative", match_ppm: float = 5.0
         if ds is not None and rerank and cands:
             cands, best_iso = _rerank_by_msm(ds, cands, match_ppm, image_ppm, norm, iso_cache,
                                              mode=mode, peak_sorted=peak_sorted,
-                                             companion_cache=comp_cache)
+                                             companion_cache=comp_cache, img_cache=img_cache)
         best = cands[0] if cands else None
         # Isotope check using the best candidate's **real** formula + adduct so the M+1/M+2
         # expectation is the true envelope (METASPACE spectral + spatial scores), not a
@@ -296,15 +313,18 @@ def build_feature_list(ds, peaks, mode: str = "negative", match_ppm: float = 5.0
         elif best_iso is not None:
             iso = best_iso
         elif best is not None:
-            iso = _candidate_iso(ds, best, image_ppm, norm, iso_cache)
+            iso = _candidate_iso(ds, best, image_ppm, norm, iso_cache, img_cache=img_cache)
         else:
             iso = isotopes.isotope_consistency(ds, mz, charge=1, tol_ppm=image_ppm,
                                                norm=norm, cache=iso_cache)
-        parent = _isotope_parent(mz, peak_mzs) if iso_flag.get(mz, False) else ""
+        parent = (_isotope_parent(mz, peak_sorted, sorted_peaks=True)
+                  if iso_flag.get(mz, False) else "")
         notes = [parent] if parent else []
         if best:
-            add = isotopes.corroborating_adducts(best.lipid.neutral_mass, mode, peak_mzs_q,
-                                                 lipid_class=best.lipid.lipid_class)
+            add = isotopes.corroborating_adducts(best.lipid.neutral_mass, mode,
+                                                 peak_mzs_q_sorted,
+                                                 lipid_class=best.lipid.lipid_class,
+                                                 sorted_peaks=True)
             # Companions of the winning reading that are present AND share its image. With
             # a dataset these replace the bare m/z coincidence count in the confidence
             # blend (the ion itself + co-localized siblings); without one the count falls
@@ -516,6 +536,7 @@ def estimate_fdr(peak_mzs, mode: str = "negative", ppm: float = 5.0, db=None,
     # same pair cache serves targets and decoys. Decoys read the peak as the base ion.
     peak_sorted = np.sort(peak_mzs)
     comp_cache = {}
+    img_cache = {} if ds is not None else None
     base_adduct = "[M-H]-" if mode == "negative" else "[M+H]+"
 
     def bonus(peak_mz, adduct, lipid_class):
@@ -527,14 +548,17 @@ def estimate_fdr(peak_mzs, mode: str = "negative", ppm: float = 5.0, db=None,
             return float("nan"), float("nan")
         if decoy_base is not None:
             # Decoys use a fabricated pattern at shifted positions — must NOT share
-            # the target cache key, so leave them uncached.
+            # the target cache key, so leave them uncached in iso_cache, while still
+            # reusing pulled ion vectors via img_cache.
             pat = _decoy_pattern(formula, decoy_base)
-            sc = isotopes.isotope_scores(ds, pat, tol_ppm=image_ppm, norm=norm)
+            sc = isotopes.isotope_scores(ds, pat, tol_ppm=image_ppm, norm=norm,
+                                         img_cache=img_cache)
         else:
             pat = isotopes.theoretical_isotope_pattern(formula, adduct, n_peaks=3)
             sc = isotopes.isotope_scores(
                 ds, pat, tol_ppm=image_ppm, norm=norm, cache=iso_cache,
-                key=isotopes._iso_key(formula, adduct, peak_mz, image_ppm, norm))
+                key=isotopes._iso_key(formula, adduct, peak_mz, image_ppm, norm),
+                img_cache=img_cache)
         return sc["spectral"], sc["spatial"]
 
     # ---- targets: best real candidate per peak, scored by the best MSM over its

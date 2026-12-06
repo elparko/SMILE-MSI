@@ -825,3 +825,62 @@ def test_side_panel_subtitle_and_spectrum_caption_do_not_overlap(ion):
         cap = texts["mean spectrum"]
         a, b = sub.get_window_extent(rend), cap.get_window_extent(rend)
         assert not a.overlaps(b), (dpi, width, a, b)
+
+
+def test_side_spectrum_cache_and_downsampling(ion, monkeypatch):
+    """Repeated side-panel renders for the same dataset spectrum reuse cached range/envelope."""
+    img, _, _ = ion
+    axis = np.linspace(400.0, 1000.0, 10000)
+    spec = np.exp(-0.5 * ((axis - 700.0) / 0.5) ** 2) * 500.0 + 1.0
+    calls = {"n": 0}
+    orig = export.signal_mz_range
+
+    def counting(a, y):
+        calls["n"] += 1
+        return orig(a, y)
+
+    monkeypatch.setattr(export, "signal_mz_range", counting)
+    export._SIDE_SPECTRUM_CACHE.clear()
+    info1 = export._prepare_side_spectrum((axis, spec))
+    info2 = export._prepare_side_spectrum((axis, spec))
+    assert info1 is info2
+    assert calls["n"] == 1
+    assert info1["plot_axis"].size <= 2 * export._SIDE_SPECTRUM_MAX_BINS + 2
+    assert float(info1["plot_spec"].max()) == pytest.approx(float(spec.max()))
+    # Nearest index via binary search matches exact argmin
+    j_fast = export._nearest_mz_index(info1["axis"], 700.0, info1["is_sorted"])
+    j_ref = int(np.argmin(np.abs(axis - 700.0)))
+    assert j_fast == j_ref
+    # Render two gallery panels sharing the same spectrum: no recomputation
+    f1 = export.render_ion_panel(img, mz=700.0, mean_spectrum=(axis, spec), dpi=70)
+    f2 = export.render_ion_panel(img, mz=750.0, mean_spectrum=(axis, spec), dpi=70)
+    export._close(f1); export._close(f2)
+    assert calls["n"] == 1
+
+
+def test_save_figure_png_fast_compression_and_vector_untouched(ion, tmp_path, monkeypatch):
+    """PNG exports pass compress_level=1; PDF/SVG vector exports do not pass pil_kwargs."""
+    img, axis, spec = ion
+    seen = {}
+
+    def spy_savefig(fig, path, **kw):
+        seen[kw.get("format")] = kw
+        return type(fig).savefig(fig, path, **kw)
+
+    for fmt in ("png", "pdf", "svg"):
+        fig = export.render_ion_panel(img, mz=700.0, mean_spectrum=(axis, spec), dpi=70)
+        monkeypatch.setattr(fig, "savefig", lambda p, _f=fig, **kw: spy_savefig(_f, p, **kw))
+        out = tmp_path / f"out.{fmt}"
+        export.save_figure(fig, str(out), dpi=70)
+        assert _nonempty(out)
+
+    assert seen["png"].get("pil_kwargs") == {"compress_level": 1}
+    assert "pil_kwargs" not in seen["pdf"]
+    assert "pil_kwargs" not in seen["svg"]
+
+
+def test_launch_script_calls_freeze_support():
+    """PyInstaller entry point invokes multiprocessing.freeze_support()."""
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "scripts" / "launch.py").read_text()
+    assert "multiprocessing.freeze_support()" in src

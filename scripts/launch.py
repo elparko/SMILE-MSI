@@ -1,9 +1,11 @@
 """Frozen-app entry point (PyInstaller analyses this script)."""
+import multiprocessing
 import os
 
 from smile_msi.gui import boot
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     if os.environ.get("SMILE_MSI_SELFTEST"):
         # Frozen-bundle smoke test (used by CI right after PyInstaller): import the whole
         # GUI stack and build the main window, then exit 0. Catches a missing hidden import

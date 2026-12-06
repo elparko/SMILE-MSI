@@ -7,13 +7,14 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .. import (spatial, imaging)
+from . import common
 from .ionannotations import LEGEND_GAP_PX
 from .common import (PIXEL_COLORS, ROI_COLOR, colormap, _spectrum_view, SpectrumViewBox,
                      lock_legend, fill_table, hex_to_rgba, ControlBar, dark_image_view,
                      pick_and_build, find_spatial, enable_pinch_zoom, tool_button,
                      signal_mz_range, plot_caption, confirm, icon, guarded, ACCENT, DANGER,
-                     NoScrollComboBox, NoScrollSpinBox, NoScrollDoubleSpinBox, NoScrollSlider,
-                     note, section_title)
+                     MUTED_QSS, NoScrollComboBox, NoScrollSpinBox, NoScrollDoubleSpinBox,
+                     NoScrollSlider, note, section_title)
 
 # Refine pill entries → spatial.ring_mask mode (None = the filled mask as-is,
 # "invert" = every acquired pixel the mask does NOT cover).
@@ -43,6 +44,15 @@ def _apex_bin(axis, y, mz, rel_win=5e-5):
     if hi > lo:
         return lo + int(np.argmax(y[lo:hi]))
     return int(np.argmin(np.abs(axis - mz)))
+
+
+class _NonNegativeAxis(pg.AxisItem):
+    """Left Y-axis for intensity spectra that suppresses negative tick labels in the
+    shallow peak-marker gutter below y=0."""
+
+    def tickStrings(self, values, scale, spacing):  # noqa: N802 (pyqtgraph API)
+        raw = super().tickStrings(values, scale, spacing)
+        return ["" if v < -1e-12 else t for v, t in zip(values, raw)]
 
 
 class IonTabMixin:
@@ -125,15 +135,18 @@ class IonTabMixin:
         # image + spectrum — the feature table now lives in the right-hand dock
         self._roi_color = ROI_COLOR              # ROI drawing color (user-overridable below)
         rightw = QtWidgets.QWidget()
+        rightw.setObjectName("ionWorkspace")
+        rightw.setProperty("ghostZone", True)    # ghost buttons without beating #primaryAction
         rightw.setMinimumWidth(360)
         rv = QtWidgets.QVBoxLayout(rightw)
         rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(0)
         # ROI toolbar — a wrapping ControlBar (FlowLayout) rather than a hand-built
         # QHBoxLayout: when the ion panel is narrow the old row overflowed past its
         # minimum and Qt shrank the children below their size hints, overlapping them
         # (the "Freehand (bru…ons" cram in the screenshot). The bar now reflows whole
         # groups onto a second row instead.
-        bar = ControlBar()
+        bar = ControlBar(spacing=12)
         self.roi_chk = QtWidgets.QCheckBox("Draw ROI")
         self.roi_chk.setToolTip("Turn on ROI drawing to outline a region on the image (pick a shape or the freehand brush). With it off, clicking the image plots that pixel's spectrum instead.")
         self.roi_chk.toggled.connect(self._toggle_roi)
@@ -363,21 +376,21 @@ class IonTabMixin:
         # always live (see enable_pinch_zoom below); these buttons add explicit zoom in/out
         # and a fit-to-image, handy while drawing an ROI.
         b_zoom_in = QtWidgets.QPushButton("＋")
-        b_zoom_in.setMaximumWidth(34)
+        b_zoom_in.setFixedWidth(30)
         b_zoom_in.setIcon(icon("zoom-in"))
         b_zoom_in.setText("")
         b_zoom_in.setToolTip("Zoom in  (or pinch / scroll on the image)")
         b_zoom_in.setAccessibleName("Zoom in")
         b_zoom_in.clicked.connect(lambda: self._zoom_image(1.0 / 1.3))
         b_zoom_out = QtWidgets.QPushButton("－")
-        b_zoom_out.setMaximumWidth(34)
+        b_zoom_out.setFixedWidth(30)
         b_zoom_out.setIcon(icon("zoom-out"))
         b_zoom_out.setText("")
         b_zoom_out.setToolTip("Zoom out  (or pinch / scroll on the image)")
         b_zoom_out.setAccessibleName("Zoom out")
         b_zoom_out.clicked.connect(lambda: self._zoom_image(1.3))
         b_fit = QtWidgets.QPushButton("Fit")
-        b_fit.setIcon(icon("refresh"))
+        b_fit.setIcon(icon("fit"))
         b_fit.setToolTip("Fit the whole image to the view")
         b_fit.clicked.connect(self._fit_image_view)
         self.zoom_tools = self._toolbar_group(b_fit, b_zoom_in, b_zoom_out)
@@ -404,9 +417,12 @@ class IonTabMixin:
         # because the toolbar is built before the right panel — every other view shares this
         # same self.cmap_combo, so they keep working unchanged.
         self.cmap_combo = NoScrollComboBox()
-        self.cmap_combo.addItems(["viridis", "inferno", "magma", "plasma", "cividis",
-                                  "turbo", "hot", "jet", "gray"])
-        self.cmap_combo.setMaximumWidth(140)   # room for the box border + drawn chevron gutter
+        self.cmap_combo.setIconSize(QtCore.QSize(34, 12))
+        for _cm in ("viridis", "inferno", "magma", "plasma", "cividis",
+                    "turbo", "hot", "jet", "gray"):
+            self.cmap_combo.addItem(common.colormap_swatch_icon(_cm), _cm)
+        self.cmap_combo.setMinimumWidth(134)
+        self.cmap_combo.setMaximumWidth(168)   # room for gradient swatch + label + chevron
         self.cmap_combo.setToolTip("Colormap for the single-ion image. viridis/cividis are "
                                    "perceptually uniform; magma/plasma/inferno for warm "
                                    "contrast; gray/hot/jet for publication or high contrast. "
@@ -426,7 +442,26 @@ class IonTabMixin:
         bar.add_group(self.rotate_btn, self.zoom_tools)
         bar.add(b_save)
         self._build_composite_dialog()
-        rv.addWidget(bar)
+        # one slim, hairline-separated toolbar row above the canvas — tools left,
+        # ONE authoritative active-ion + pixel-hover readout pinned right
+        toolbar = QtWidgets.QWidget()
+        toolbar.setObjectName("ionToolbar")
+        toolbar.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+        tl = QtWidgets.QHBoxLayout(toolbar)
+        tl.setContentsMargins(8, 5, 10, 5)
+        tl.setSpacing(10)
+        tl.addWidget(bar, 1)
+        self.ion_readout = QtWidgets.QLabel("")
+        self.ion_readout.setObjectName("ionActiveReadout")
+        self.ion_readout.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.ion_readout.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Preferred)
+        self.ion_hover_readout = QtWidgets.QLabel("")
+        self.ion_hover_readout.setObjectName("ionHoverReadout")
+        self.ion_hover_readout.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        tl.addWidget(self.ion_readout, 0, QtCore.Qt.AlignVCenter)
+        tl.addWidget(self.ion_hover_readout, 0, QtCore.Qt.AlignVCenter)
+        self.ion_toolbar = toolbar
+        rv.addWidget(toolbar)
         right = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         self.iv = pg.ImageView()
         # Drop pyqtgraph's built-in "ROI" + "Menu" buttons at the bottom of the viewer: the
@@ -493,7 +528,12 @@ class IonTabMixin:
         # paint on left-drag when the Freehand brush is active; otherwise pan as usual
         self._orig_vb_drag = self.iv.view.mouseDragEvent
         self.iv.view.mouseDragEvent = self._brush_drag_event
+        # right-click context menu on the ion canvas (respects pyqtgraph ViewBox drag-zoom
+        # and ROI item right-clicks, which accept events before ViewBox.mouseClickEvent)
+        self.iv.view.setMenuEnabled(True)
+        self.iv.view.raiseContextMenu = self._show_ion_context_menu
         self.iv.getView().scene().sigMouseClicked.connect(self._image_clicked)
+        self.iv.getView().scene().sigMouseMoved.connect(self._on_ion_hover)
         # optical/histology backdrop sits behind the ion image in this same view (it also
         # backs the colour overlay, which renders into self.iv) — see gui/optical.py
         self._register_optical_view(self.iv.view, self.iv.getImageItem())
@@ -502,14 +542,33 @@ class IonTabMixin:
         # ROI drawing / panning underneath; double-clicking a label renames it (_image_clicked).
         from .ionannotations import IonAnnotations
         self.ion_annot = IonAnnotations(self.iv)
-        self.iv.setToolTip("Click a pixel to plot its spectrum  ·  double-click an ion label in the legend to rename it  ·  turn on 'Draw ROI' to outline a region.")
-        right.addWidget(self.iv)
-        self.spectrum = pg.PlotWidget(viewBox=SpectrumViewBox())  # box-drag zooms m/z only
+        self.iv.setToolTip(
+            "Click a pixel to plot its spectrum · Right-click for quick actions · "
+            "Double-click an ion label to rename it · Turn on 'Draw ROI' to outline a region.")
+        _canvas_outer = QtWidgets.QWidget()
+        _co_lay = QtWidgets.QVBoxLayout(_canvas_outer)
+        _co_lay.setContentsMargins(3, 3, 3, 3)
+        _co_lay.setSpacing(0)
+        _canvas_frame = QtWidgets.QFrame()
+        _canvas_frame.setObjectName("ionCanvasFrame")
+        _cf_lay = QtWidgets.QVBoxLayout(_canvas_frame)
+        _cf_lay.setContentsMargins(1, 1, 1, 1)
+        _cf_lay.setSpacing(0)
+        _cf_lay.addWidget(self.iv)
+        _co_lay.addWidget(_canvas_frame)
+        right.addWidget(_canvas_outer)
+        self.spectrum = pg.PlotWidget(
+            viewBox=SpectrumViewBox(),
+            axisItems={"left": _NonNegativeAxis("left")},
+        )                                                 # box-drag zooms m/z only
+        self.spectrum.getPlotItem().layout.setContentsMargins(6, 10, 8, 2)  # prevents top y-tick clip
         self.spectrum.setLabel("bottom", "m/z")
         self.spectrum.setLabel("left", "intensity")
         # pin the legend to the top-right corner (just inside the plot frame, below the
         # axis ticks) rather than pyqtgraph's default top-left where it crowds the Y axis.
-        lock_legend(self.spectrum.addLegend(offset=(-10, 10)))   # legend stays pinned, can't be dragged off
+        _leg = self.spectrum.addLegend(offset=(14, 6))    # top-left; hidden when only 1 trace is shown
+        lock_legend(_leg)
+        _leg.setVisible(False)
         _spec_vb = _spectrum_view(self.spectrum)  # left-drag = X-only box zoom, baseline at 0
         # the found-peak rail (see _mark_peaks) lives in a thin gutter *below* the m/z
         # axis, so let Y open up just below the baseline. Y isn't mouse-pannable, so
@@ -533,7 +592,15 @@ class IonTabMixin:
         self.specw = specw
         sv = QtWidgets.QVBoxLayout(specw)
         sv.setContentsMargins(0, 0, 0, 0)
-        bar2 = QtWidgets.QHBoxLayout()
+        sv.setSpacing(0)
+        spec_header = QtWidgets.QWidget()
+        spec_header.setObjectName("specHeader")
+        spec_header.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+        spec_header.setFixedHeight(32)
+        self.spec_header = spec_header
+        bar2 = QtWidgets.QHBoxLayout(spec_header)
+        bar2.setContentsMargins(4, 0, 8, 0)
+        bar2.setSpacing(2)
         # chevron that collapses the spectrum plot down to this one-line header (handing
         # the space to the ion image) and restores it again. The header stays visible
         # while collapsed, so there's always a way to bring the spectrum back.
@@ -543,12 +610,16 @@ class IonTabMixin:
         self.spec_collapse_btn.setToolTip("Hide the spectrum panel")
         self.spec_collapse_btn.clicked.connect(self._toggle_spectrum_panel)
         bar2.addWidget(self.spec_collapse_btn)
-        bar2.addWidget(QtWidgets.QLabel("Spectrum:"))
+        _spec_title = QtWidgets.QLabel("Spectrum")
+        _spec_title.setObjectName("specTitle")
+        bar2.addWidget(_spec_title)
+        bar2.addSpacing(8)
         # the zoom/clear tools + hint only make sense with the plot shown — grouped into
         # one widget so they hide together when the panel collapses.
         self._spec_tools = QtWidgets.QWidget()
         st = QtWidgets.QHBoxLayout(self._spec_tools)
         st.setContentsMargins(0, 0, 0, 0)
+        st.setSpacing(1)
         b_reset = QtWidgets.QPushButton("Reset (R)")
         b_reset.setIcon(icon("refresh"))
         b_reset.setToolTip("Refit the spectrum to all visible traces  (R, or double-click the plot)")
@@ -572,34 +643,59 @@ class IonTabMixin:
                                "selection at once: per-pixel clicks, the drawn-ROI mean, and "
                                "region means. The ROI and regions themselves are kept.")
         b_clear_all.clicked.connect(self._clear_spectrum_overlays)
+        # compact icon-only view controls (labels ride the tooltips + accessible names)
+        for _b, _name in ((b_reset, "Reset view (R)"), (b_zin, "Zoom in"), (b_zout, "Zoom out")):
+            _b.setText("")
+            _b.setAccessibleName(_name)
+            _b.setFixedWidth(30)
+        b_clear_px.setText("Pixels")
+        b_clear_px.setAccessibleName("Clear pixel spectra")
+        b_clear_px.setIcon(icon("remove"))
+        b_clear_all.setText("Clear all")
+        b_clear_all.setIcon(icon("remove"))
         st.addWidget(b_reset)
         st.addWidget(b_zin)
         st.addWidget(b_zout)
+        _sep = QtWidgets.QFrame()
+        _sep.setFrameShape(QtWidgets.QFrame.VLine)
+        _sep.setFixedSize(1, 16)
+        _sep.setStyleSheet("background: rgba(128,128,128,0.25); border: none;")
+        st.addSpacing(4)
+        st.addWidget(_sep)
+        st.addSpacing(4)
         st.addWidget(b_clear_px)
         st.addWidget(b_clear_all)
         # Trace manager: every spectrum overlaid here (mean/skyline base, ROI mean, per-pixel
         # clicks, region means) with show/hide toggles. Lives behind this button instead of a
         # right-panel section, so it sits with the plot it manages.
         self.b_traces = QtWidgets.QPushButton("Traces…")
-        self.b_traces.setIcon(icon("settings"))
+        self.b_traces.setIcon(icon("trace"))
         self.b_traces.setToolTip("Show or hide each spectrum overlaid on this plot — the "
                                  "mean/skyline base, ROI mean, per-pixel clicks, and region traces")
         self.b_traces.clicked.connect(self._open_traces_dialog)
         st.addWidget(self.b_traces)
-        st.addWidget(QtWidgets.QLabel("  drag = zoom · click a peak to select · ←/→ step · P = pick"))
+        # the interaction hint now rides the plot's tooltip instead of a crowded label
+        self.spectrum.setToolTip("Drag across the spectrum to zoom · Click a peak to select · "
+                                 "←/→ step peaks · P = find peaks · R = reset")
         bar2.addWidget(self._spec_tools)
-        bar2.addStretch(1)
-        sv.addLayout(bar2)
+        sv.addWidget(spec_header)
         sv.addWidget(self.spectrum)
         self._build_spectra_dialog()
         right.addWidget(specw)
         right.setChildrenCollapsible(False)
-        right.setSizes([520, 280])
+        right.setSizes([625, 192])
         self.spectrum_splitter = right
-        self._ion_hint = plot_caption("Click a pixel to plot its spectrum  ·  double-click an ion label to rename it  ·  turn on 'Draw ROI' to outline a region.")
+        bar2.addStretch(1)
+        _key_hint = QtWidgets.QLabel("Drag zoom · ←/→ step · P pick · R reset")
+        _key_hint.setObjectName("specKeyHint")
+        _key_hint.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        bar2.addWidget(_key_hint)
+        # (the old canvas hint strip is retired: the same text is the ion canvas tooltip)
+        self._ion_hint = plot_caption("Click pixel for spectrum · Right-click for quick actions · Double-click label to rename")
+        self._ion_hint.setParent(rightw)
+        self._ion_hint.hide()
         self._spectrum_sizes = None        # remembered split sizes while collapsed
-        rv.addWidget(right)
-        rv.addWidget(self._ion_hint)
+        rv.addWidget(right, 1)
         self.tabs.addTab(rightw, "Ion image")
 
     # ----- on-demand panels relocated off the right dock ------------------- #
@@ -663,7 +759,7 @@ class IonTabMixin:
             self._spec_tools.show()
             self.spec_collapse_btn.setArrowType(QtCore.Qt.DownArrow)
             self.spec_collapse_btn.setToolTip("Hide the spectrum panel")
-            split.setSizes(self._spectrum_sizes or [520, 280])
+            split.setSizes(self._spectrum_sizes or [625, 192])
 
     def _projection(self):
         return "max" if self.proj_combo.currentText().startswith("skyline") else "mean"
@@ -675,9 +771,14 @@ class IonTabMixin:
         # Fast-mode backdrop: once the ion cache (cube) is built, serve mean *and* skyline
         # from it so they match the cube-served ROI/region overlays in scale & resolution
         # and the spectrum view stays instant — switching to skyline no longer streams every
-        # pixel off disk on the GUI thread. Without a cube, fall back to the exact stream.
-        cube_spec = (self.ds.cube_max_spectrum() if proj == "max"
-                     else self.ds.cube_mean_spectrum())
+        # pixel off disk on the GUI thread. When the cube has persisted ``colmax`` (Wave 1),
+        # ``cube.max_spectrum()`` returns in O(1) without reading any chunks.
+        cube = getattr(self.ds, "_cube", None)
+        if proj == "max" and getattr(cube, "_colmax", None) is not None:
+            cube_spec = cube.max_spectrum()
+        else:
+            cube_spec = (self.ds.cube_max_spectrum() if proj == "max"
+                         else self.ds.cube_mean_spectrum())
         pending = False
         if cube_spec is not None:
             axis, spec = cube_spec
@@ -700,11 +801,13 @@ class IonTabMixin:
         self.spectrum.addItem(self.peak_marker)        # survives the clear()
         name = ("mean (skyline pending fast cache)" if pending
                 else "skyline (max)" if proj == "max" else "mean")
-        base = self.spectrum.plot(axis, spec, pen=pg.mkPen("#7aa6da", width=1), name=name)
+        _trace_col = common.theme_tokens()["trace_blue"]
+        base = self.spectrum.plot(axis, spec, pen=pg.mkPen(_trace_col, width=1.15), name=name)
         base._overlay_name = f"{name} spectrum"
-        base._overlay_color = "#7aa6da"
+        base._overlay_color = _trace_col
+        base._smile_base_trace = True
         self._base_curve = base
-        self.spectrum.setLabel("left", f"{name} intensity")
+        self.spectrum.setLabel("left", "intensity" if name == "mean" else f"{name} int.")
         # pin the pan/zoom limits to the full acquired range (you can still explore it
         # all), but open on just the m/z window that holds signal — the empty tail past
         # the last real peak is cropped out so the spectrum reads like a publication
@@ -712,13 +815,12 @@ class IonTabMixin:
         vb = self.spectrum.getViewBox()
         # yMin stays unpinned so the found-peak rail's gutter below the baseline shows
         # (see _mark_peaks); Y isn't mouse-pannable, so the view can't drift down.
-        vb.setLimits(xMin=float(axis[0]), xMax=float(axis[-1]), yMin=None)
-        # Keep Y auto-fitting to the visible peaks — a one-shot autoRange() would *disable*
-        # continuous auto-ranging, freezing Y to the base spectrum's scale so taller/shorter
-        # overlays (region & feature spectra) never appear. Set X explicitly and re-assert
-        # the auto-Y that _spectrum_view promises.
         lo, hi = signal_mz_range(axis, spec) or (float(axis[0]), float(axis[-1]))
-        vb.setXRange(lo, hi, padding=0)
+        span = max(float(hi - lo), 1.0)
+        xpad = span * 0.025                      # ~2.5 % breathing room so edge peaks/markers never clip
+        vb.setDefaultPadding(0.015)              # tight vertical padding → no wasted -100 band below 0
+        vb.setLimits(xMin=float(axis[0]) - xpad, xMax=float(axis[-1]) + xpad, yMin=None)
+        vb.setXRange(lo - xpad, hi + xpad, padding=0)
         vb.enableAutoRange(axis="y", enable=True)
         vb.setAutoVisible(y=True)
         self._highlight_active_peak()                  # restore the halo on the active peak
@@ -730,7 +832,12 @@ class IonTabMixin:
         after a one-shot fit), freezing Y to whatever's shown — so later overlays or
         X-zooms wouldn't refit. Used by the Reset buttons and the double-click reset."""
         vb = self.spectrum.getViewBox()
-        vb.autoRange()
+        if getattr(self, "_disp_axis", None) is not None and getattr(self, "_disp_y", None) is not None and len(self._disp_axis):
+            lo, hi = signal_mz_range(self._disp_axis, self._disp_y) or (float(self._disp_axis[0]), float(self._disp_axis[-1]))
+            xpad = max(float(hi - lo), 1.0) * 0.025
+            vb.setXRange(lo - xpad, hi + xpad, padding=0)
+        else:
+            vb.autoRange(padding=0.025)
         vb.enableAutoRange(axis="y", enable=True)
         vb.setAutoVisible(y=True)
 
@@ -1593,6 +1700,10 @@ class IonTabMixin:
     def _image_clicked(self, ev):
         if self.ds is None:
             return
+        # Right-click belongs to the ion canvas context menu (or ROI edge menu) — never
+        # let it plot a pixel spectrum or deselect the active feature.
+        if ev.button() == QtCore.Qt.RightButton:
+            return
         vb = self.iv.getView()
         # Double-clicking a legend label renames that ion (WYSIWYG edit) — checked before the
         # ROI/pixel handlers and only when not mid-draw, so it never interferes with drawing.
@@ -1763,6 +1874,8 @@ class IonTabMixin:
         if peaks:
             self.set_active_mz(peaks[0]["mz"])
         self._mark_dirty()                                # picking isn't undoable → hook here
+        if not getattr(self, "_restoring", False) and hasattr(self, "_save_feature_cache"):
+            self._save_feature_cache(self.ds)
         # say so when the cap bound: a capped count is the cap, not a measurement of this
         # region, and two regions that both stop at it have not been shown to agree
         capped = (f" of {n_detected} detected — raise Max peaks to keep the rest"
@@ -1999,7 +2112,7 @@ class IonTabMixin:
         self._update_selected_feature_ui()
 
     # vertical fraction of the visible peak height reserved for the rail gutter below 0
-    _RAIL_FRAC = 0.06
+    _RAIL_FRAC = 0.032
 
     def _mark_peaks(self):
         prior = getattr(self, "_peak_scatter", None)     # drop the old markers first
@@ -2018,7 +2131,7 @@ class IonTabMixin:
         vb = self.spectrum.getViewBox()
         y1 = vb.viewRange()[1][1]
         g = (y1 if y1 > 0 else 1.0) * self._RAIL_FRAC
-        sc = pg.ScatterPlotItem(x=pmz, y=np.full(len(pmz), -g), symbol="t1", size=12,
+        sc = pg.ScatterPlotItem(x=pmz, y=np.full(len(pmz), -g), symbol="t1", size=9,
                                 brush=pg.mkBrush(DANGER),
                                 pen=pg.mkPen("#ffffff", width=0.5), hoverable=True,
                                 hoverBrush=pg.mkBrush("#ffcc00"), hoverSize=16, data=pmz)
@@ -2194,6 +2307,23 @@ class IonTabMixin:
             self.iv.setColorMap(colormap(cmap))
             self._applied_cmap = cmap
 
+    @staticmethod
+    def _vec_stats(vec, high: float):
+        """Compute ``(anchor, rel_max)`` in 1D pixel space in a single percentile pass.
+        ``anchor`` is the ``high`` percentile of finite pixel values; ``rel_max`` is
+        ``100 * max / anchor`` (matching :func:`imaging.relative_max`)."""
+        arr = np.asarray(vec, dtype=float)
+        if not arr.size:
+            return 0.0, 0.0
+        mask = np.isfinite(arr)
+        finite = arr if mask.all() else arr[mask]
+        if not finite.size:
+            return 0.0, 0.0
+        anchor = float(np.percentile(finite, high))
+        if anchor <= 0.0:
+            return anchor, 0.0
+        return anchor, 100.0 * float(finite.max()) / anchor
+
     def refresh_ion_image(self):
         if self.ds is None:
             return
@@ -2213,10 +2343,12 @@ class IonTabMixin:
             # Nothing has been displayed yet: fall back to the TIC as a tissue backdrop so the
             # ion view is never blank and still rotates — no need to pick a peak first to make
             # Rotate do anything (the reported "I have to select a peak for it to rotate").
-            img = self.ds.tic_image()
+            # Clip in 1D pixel space (acquired pixels only) before scattering into the 2D grid.
+            vec = self.ds.tic()
+            img = self.ds.to_image(imaging.quantile_clip(vec, high=high), fill=np.nan)
             auto = (getattr(self, "_iv_img_shape", None) != img.shape)
             self._iv_img_shape = img.shape
-            self.iv.setImage(imaging.quantile_clip(img, high=high), autoLevels=True, autoRange=auto)
+            self.iv.setImage(img, autoLevels=True, autoRange=auto)
             self._apply_cmap(cmap)
             self._refresh_optical()
             self._show_scale_legend([])          # TIC has no single-peak % readout
@@ -2227,19 +2359,36 @@ class IonTabMixin:
         if self._park_ion_until_cache(mz, p):
             return
         # A class composite renders the composite of its member ions (acts as one feature);
-        # a normal feature renders its single ion image.
-        img = (self._peak_image(p) if p is not None
-               else self.ds.ion_image(mz, tol_ppm=self.ppm, reduce=self.reduce, norm=self.norm))
+        # a normal feature renders its single ion image. Compute percentiles, windowing, and
+        # clipping in 1D pixel space (skipping empty grid cells) before scattering once to 2D.
+        vec = (self._peak_vector(p) if p is not None
+               else self.ds.ion_vector(mz, tol_ppm=self.ppm, reduce=self.reduce, norm=self.norm))
+        anchor, rel_max = self._vec_stats(vec, high)
         # Preserve the user's zoom/pan across peak changes — only refit the view when the
         # tissue grid itself changes (a new dataset or a rotation), not on every new ion.
-        auto = (getattr(self, "_iv_img_shape", None) != img.shape)
-        self._iv_img_shape = img.shape
+        img_shape = (self.ds.height, self.ds.width)
+        auto = (getattr(self, "_iv_img_shape", None) != img_shape)
+        self._iv_img_shape = img_shape
         if p is not None and ("lo" in p or "hi" in p):
             # honor the feature's own intensity window (percentile contrast handles)
-            self.iv.setImage(self._windowed(img, *self._feature_window(p)), autoLevels=False,
+            lo, hi = self._feature_window(p)
+            disp_vec = imaging.relative_window(vec, lo, hi, clip=high,
+                                               anchor=(anchor if anchor > 0.0 else None))
+            self.iv.setImage(self.ds.to_image(disp_vec, fill=np.nan), autoLevels=False,
                              levels=(0.0, 1.0), autoRange=auto)
         else:
-            self.iv.setImage(imaging.quantile_clip(img, high=high), autoLevels=True, autoRange=auto)
+            if high >= 100.0:
+                disp_vec = vec
+            else:
+                arr = np.asarray(vec, dtype=float)
+                mask = np.isfinite(arr)
+                finite = arr if (arr.size and mask.all()) else arr[mask]
+                if finite.size and anchor > float(finite.min()):
+                    disp_vec = np.clip(arr, float(finite.min()), anchor)
+                else:
+                    disp_vec = arr
+            self.iv.setImage(self.ds.to_image(disp_vec, fill=np.nan), autoLevels=True,
+                             autoRange=auto)
         self._apply_cmap(cmap)
         self._refresh_optical()                  # keep the backdrop opacity after re-imaging
         if p is not None and p.get("is_class"):
@@ -2251,23 +2400,126 @@ class IonTabMixin:
             # Peak intensity as a % of the global Hotspot clip (= 100%). Anchored to that fixed
             # setting, NOT the per-feature contrast window — so dragging the intensity-window /
             # histogram handles changes the displayed contrast but never moves the peak readout.
-            self._show_scale_legend([(mz, None, imaging.relative_max(img, high))])
-            if auto:
+            cur_msg = self.statusBar().currentMessage()
+            if (cur_msg.startswith(("Open an imzML", "Loaded — showing TIC"))
+                    or cur_msg.endswith("Features ready.")):
+                self.statusBar().clearMessage()
+            had_legend = bool(getattr(getattr(self, "ion_annot", None), "rows", None))
+            self._show_scale_legend([(mz, None, rel_max)])
+            if auto or not had_legend:
                 self._fit_image_view()
+                QtCore.QTimer.singleShot(0, self, self._fit_image_view)
             lab = self.annotate(mz)
-            self._set_ion_tab_caption(f"m/z {mz:.3f}")
-            self.statusBar().showMessage(f"m/z {mz:.4f}  {lab}".strip())
+            self._set_ion_tab_caption(f"m/z {mz:.4f} · {lab}" if lab else f"m/z {mz:.4f}")
+
+    # ----- feature search/filter hook (overrides FeaturesTabMixin in MRO) -- #
+    def _apply_feature_filter(self):
+        """Delegate to RightPanelMixin._filter_feature_table so every caller
+        (features.py, ion.py, feat_search) runs the enhanced live search filter."""
+        if hasattr(self, "_filter_feature_table"):
+            self._filter_feature_table()
+
+    # ----- ion canvas right-click context menu & hover readout ------------- #
+    def _build_ion_context_menu(self):
+        """Build the right-click context menu for the main ion image canvas."""
+        menu = QtWidgets.QMenu(self)
+        has_ds = getattr(self, "ds", None) is not None
+        if self.active_mz is not None:
+            mz = float(self.active_mz)
+            in_list = self._mz_in_list(mz) if hasattr(self, "_mz_in_list") else False
+            act_add = menu.addAction("Add active m/z to feature list", self._add_active_to_list)
+            act_add.setIcon(icon("add"))
+            act_add.setEnabled(has_ds and not in_list)
+            if in_list:
+                act_add.setToolTip(f"m/z {mz:.4f} is already in the feature list")
+        act_copy = menu.addAction("Copy ion image to clipboard", self._copy_ion_image_to_clipboard)
+        act_copy.setIcon(icon("copy"))
+        act_copy.setEnabled(has_ds)
+        act_fit = menu.addAction("Fit image to view", self._fit_image_view)
+        act_fit.setIcon(icon("refresh"))
+        act_reset = menu.addAction("Reset spectrum zoom", self._reset_spectrum_view)
+        act_reset.setIcon(icon("refresh"))
+        menu.addSeparator()
+        act_export = menu.addAction("Export ion image…", self.save_ion_image)
+        act_export.setIcon(icon("export"))
+        act_export.setEnabled(has_ds)
+        return menu
+
+    def _show_ion_context_menu(self, ev):
+        """Show the ion-canvas context menu on ViewBox right-click without
+        interfering with ROI item menus, right-drag zoom, or pixel clicking."""
+        menu = self._build_ion_context_menu()
+        self._last_ion_menu = menu              # keep alive while popup is open
+        pos = ev.screenPos().toPoint() if hasattr(ev, "screenPos") else QtGui.QCursor.pos()
+        menu.popup(pos)
+
+    def _copy_ion_image_to_clipboard(self):
+        """Render the current ion image view to a QPixmap and copy it to the clipboard."""
+        iv = getattr(self, "iv", None)
+        if self.ds is None or iv is None:
+            self.statusBar().showMessage("Load a dataset first to copy the ion image.")
+            return None
+        target = getattr(getattr(iv, "ui", None), "graphicsView", None) or iv
+        pm = target.grab()
+        if pm.isNull():
+            self.statusBar().showMessage("Could not capture ion image.")
+            return None
+        cb = QtWidgets.QApplication.clipboard()
+        if cb is not None:
+            cb.setPixmap(pm)
+        self.statusBar().showMessage("Copied ion image to clipboard.")
+        return pm
+
+    def _on_ion_hover(self, scene_pos):
+        """Lightweight O(1) pixel hover readout on the ion image canvas."""
+        lbl = getattr(self, "ion_hover_readout", None)
+        if lbl is None:
+            return
+        if self.ds is None or self._pix_lookup is None or getattr(self, "iv", None) is None:
+            if lbl.text():
+                lbl.setText("")
+            return
+        vb = self.iv.getView()
+        if not vb.sceneBoundingRect().contains(scene_pos):
+            if lbl.text():
+                lbl.setText("")
+            return
+        p = vb.mapSceneToView(scene_pos)
+        r, c = int(p.y()), int(p.x())
+        lut = self._pix_lookup
+        if not (0 <= r < lut.shape[0] and 0 <= c < lut.shape[1]) or int(lut[r, c]) < 0:
+            if lbl.text():
+                lbl.setText("")
+            return
+        img = getattr(self.iv, "image", None)
+        val_txt = ""
+        if img is not None and img.ndim == 2 and 0 <= r < img.shape[0] and 0 <= c < img.shape[1]:
+            v = float(img[r, c])
+            if np.isfinite(v):
+                if abs(v) >= 1000 or (0 < abs(v) < 0.01):
+                    val_txt = f" · {v:.2e}"
+                elif abs(v) >= 10:
+                    val_txt = f" · {v:.1f}"
+                else:
+                    val_txt = f" · {v:.3g}"
+        lbl.setText(f"({c}, {r}){val_txt}")
 
     def _set_ion_tab_caption(self, detail):
         """Keep the Ion-image tab title short and *stable* ('Ion image') so the live view
         detail never widens the tab strip and pushes other tabs off the right edge. The
-        detail (m/z · TIC · overlay · ratio …) rides the tab's tooltip instead — it's also
-        in the status bar and the right-panel 'Selected' chip, so nothing is lost."""
+        detail (m/z · TIC · overlay · ratio …) rides the tab's tooltip and the crisp
+        active-ion readout strip below the canvas."""
         if self.tabs.tabText(0) != "Ion image":
             self.tabs.setTabText(0, "Ion image")
         strip = getattr(self, "tab_strip", None)
         if strip is not None and strip.count() > 0:
             strip.setTabToolTip(0, f"Ion image — {detail}" if detail else "Ion image")
+        ro = getattr(self, "ion_readout", None)
+        if ro is not None:
+            text = (detail or "").strip()
+            shown = ro.fontMetrics().elidedText(text, QtCore.Qt.ElideRight, 340) if text else ""
+            ro.setText(shown)
+            ro.setToolTip(text)
 
     def _park_ion_until_cache(self, mz, p):
         """While the fast cache is still building, an m/z with no extracted column would
@@ -2293,15 +2545,14 @@ class IonTabMixin:
             "(drawing it now would read every spectrum off disk).")
         return True
 
-    def _peak_image(self, p):
-        """Displayed image for a feature: a class composite renders the composite of its
-        member ions (so a class behaves as one feature everywhere it's drawn); a normal
-        feature renders its single ion image."""
+    def _peak_vector(self, p):
+        """1D per-pixel intensity vector for a feature: a class composite returns the
+        composite of its member ions; a normal feature returns its single ion vector."""
         if p is not None and p.get("is_class"):
             members = [self._apex_mz(m) for m in (p.get("members") or [])]
-            return self.ds.composite_image(members, tol_ppm=self.ppm,
-                                           reduce=self.reduce, norm=self.norm,
-                                           weight=self.composite_weight)
+            return self.ds.composite_vector(members, tol_ppm=self.ppm,
+                                            reduce=self.reduce, norm=self.norm,
+                                            weight=self.composite_weight)
         mz = self._apex_mz(p["mz"])
         # Before the cube exists, an apex-snapped m/z that misses the extracted feature
         # column would stream the whole slide off disk; the catalogued m/z's exact column
@@ -2309,7 +2560,13 @@ class IonTabMixin:
         if (mz != float(p["mz"]) and self.ds.ion_needs_disk_pass(mz, self.ppm, self.reduce)
                 and not self.ds.ion_needs_disk_pass(float(p["mz"]), self.ppm, self.reduce)):
             mz = float(p["mz"])
-        return self.ds.ion_image(mz, tol_ppm=self.ppm, reduce=self.reduce, norm=self.norm)
+        return self.ds.ion_vector(mz, tol_ppm=self.ppm, reduce=self.reduce, norm=self.norm)
+
+    def _peak_image(self, p):
+        """Displayed image for a feature: a class composite renders the composite of its
+        member ions (so a class behaves as one feature everywhere it's drawn); a normal
+        feature renders its single ion image."""
+        return self.ds.to_image(self._peak_vector(p), fill=np.nan)
 
     def _windowed(self, img, lo, hi):
         """Normalize an ion image to [0,1] for display using the feature's
@@ -2347,9 +2604,9 @@ class IonTabMixin:
             self._overlay_base = self._overlay_base_key = None
             self._stop_pulse()
             self._pulse_norm = None
-            img = self.ds.tic_image()
+            img = self.ds.to_image(imaging.quantile_clip(self.ds.tic(), high=clip), fill=np.nan)
             self._iv_img_shape = img.shape
-            self.iv.setImage(imaging.quantile_clip(img, high=clip), autoLevels=True)
+            self.iv.setImage(img, autoLevels=True)
             self._apply_cmap(self.cmap_combo.currentText())
             self._refresh_optical()
             self._show_scale_legend([])
@@ -2361,19 +2618,37 @@ class IonTabMixin:
                         reverse=True)[:self.color_overlay_max] if capped else vis)
         key = (self._overlay_key(), self.color_overlay_max)   # the cap participates in the cache key
         if getattr(self, "_overlay_base", None) is None or key != getattr(self, "_overlay_base_key", None):
-            acc, used, rows = None, 0, []
+            # Composite all channels in 1D pixel space (acquired pixels only, skipping empty
+            # grid cells) and scatter into the 2D (H, W, 3) display array once at the end.
+            n_px = self.ds.n_pixels
+            acc_px = np.zeros((n_px, 3), dtype=np.float32)
+            used, rows = 0, []
             for p in peaks:
-                img = self._peak_image(p)        # composite for a class feature, else single ion
-                win = self._feature_window(p)
-                norm = self._windowed(img, *win)
+                vec = self._peak_vector(p)       # composite for a class feature, else single ion
+                anchor, rel_max = self._vec_stats(vec, clip)
+                lo, hi = self._feature_window(p)
+                norm = imaging.relative_window(vec, lo, hi, clip=clip,
+                                               anchor=(anchor if anchor > 0.0 else None))
+                norm32 = np.asarray(norm, dtype=np.float32)
+                bad = ~np.isfinite(norm32)
+                if bad.any():
+                    norm32 = norm32.copy()
+                    norm32[bad] = 0.0
                 colour = self._feature_color(p)
                 col = QtGui.QColor(colour)
-                tint = np.dstack([norm * col.redF(), norm * col.greenF(), norm * col.blueF()])
-                acc = tint if acc is None else np.maximum(acc, tint)
-                rows.append((p["mz"], colour, imaging.relative_max(img, clip)))
+                r, g, b = float(col.redF()), float(col.greenF()), float(col.blueF())
+                if r:
+                    np.maximum(acc_px[:, 0], norm32 * r, out=acc_px[:, 0])
+                if g:
+                    np.maximum(acc_px[:, 1], norm32 * g, out=acc_px[:, 1])
+                if b:
+                    np.maximum(acc_px[:, 2], norm32 * b, out=acc_px[:, 2])
+                rows.append((p["mz"], colour, rel_max))
                 used += 1
-            if acc is None:
-                acc = np.zeros((self.ds.height, self.ds.width, 3), dtype=float)
+            acc = np.zeros((self.ds.height, self.ds.width, 3), dtype=np.float32)
+            if used and n_px:
+                rr, cc = self.ds._pixel_rows_cols()
+                acc[rr, cc] = acc_px
             self._overlay_base, self._overlay_base_key = acc, key
             self._overlay_legend_rows = rows
             cap_note = f" — top {used} of {len(vis)} (cap {self.color_overlay_max})" if capped else ""
@@ -2498,13 +2773,18 @@ class IonTabMixin:
         if base is None:
             return
         pn = getattr(self, "_pulse_norm", None)
-        f = self._reuse_buf("_pulse_fbuf", base.shape, float)
+        f = self._reuse_buf("_pulse_fbuf", base.shape, np.float32)
         if pn is not None:
-            a = self._reuse_buf("_pulse_abuf", pn.shape, float)
+            a = self._reuse_buf("_pulse_abuf", pn.shape, np.float32)
             np.multiply(pn, 0.75, out=a)                       # push highlighted pixels toward white
             np.add(base, a[..., None], out=f)
         else:
-            np.copyto(f, base)
+            np.copyto(f, base, casting="unsafe")
+        # Mask non-finite pixels cleanly to 0 before casting to uint8 (avoids NaN-to-uint8
+        # RuntimeWarning and undefined cast values on off-tissue / sparse cells).
+        bad = ~np.isfinite(f)
+        if bad.any():
+            f[bad] = 0.0
         np.clip(f, 0.0, 1.0, out=f)
         np.multiply(f, 255.0, out=f)
         # ping-pong the uint8 buffer handed to pyqtgraph: it reads the array lazily on the next

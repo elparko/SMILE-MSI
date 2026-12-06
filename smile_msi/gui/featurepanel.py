@@ -44,6 +44,77 @@ class FeatureTable(QtWidgets.QTableWidget):
         super().scrollTo(index, hint)
         bar.setValue(x)
 
+    # ---- fit-to-width: the long annotation column elides instead of pushing the numeric
+    #      columns (intensity, S/N, …) off the right edge of the inspector ----------------
+    _natural = ()
+
+    def resizeColumnsToContents(self):  # noqa: N802 (Qt API) — fill_table calls this per refill
+        super().resizeColumnsToContents()
+        self._fit_columns()
+
+    def _flex_column(self):
+        for c in range(self.columnCount()):
+            it = self.horizontalHeaderItem(c)
+            if it is not None and it.text().strip().lower() in ("lipid", "annotation", "name"):
+                return c
+        nat = self._natural
+        return max(range(len(nat)), key=nat.__getitem__) if nat else -1
+
+    def _align_columns(self):
+        """Match header text alignment to data alignment (left for text/m/z, right for
+        numeric intensity & S/N) so headers sit directly over their column values."""
+        n = self.columnCount()
+        for c in range(n):
+            hdr = self.horizontalHeaderItem(c)
+            h_txt = hdr.text().strip().lower() if hdr is not None else ""
+            numeric = h_txt in ("intensity", "s/n", "snr", "ppm", "fdr")
+            align = (QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter) if numeric else (
+                QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+            if hdr is not None:
+                hdr.setTextAlignment(align)
+            if numeric:
+                for r in range(self.rowCount()):
+                    it = self.item(r, c)
+                    if it is not None:
+                        it.setTextAlignment(align)
+
+    def _measure(self, c):
+        hh = self.horizontalHeader()
+        cw = self.sizeHintForColumn(c)
+        hw = hh.sectionSizeHint(c)
+        if c == 0:
+            return max(cw, 92)
+        hf = QtGui.QFont(hh.font())
+        hf.setWeight(QtGui.QFont.Weight.DemiBold)
+        hfm = QtGui.QFontMetrics(hf)
+        hdr_it = self.horizontalHeaderItem(c)
+        hdr_w = (hfm.horizontalAdvance(hdr_it.text()) + 16) if hdr_it is not None else hw
+        return max(cw + 4, hdr_w)
+
+    def _fit_columns(self):
+        n = self.columnCount()
+        if n < 2:
+            return
+        self._align_columns()
+        nat = self._natural = tuple(self._measure(c) for c in range(n))
+        flex = self._flex_column()
+        if flex < 0:
+            return
+        avail = self.viewport().width()
+        if avail <= 0:
+            return
+        others = sum(w for c, w in enumerate(nat) if c != flex)
+        # Give the lipid / annotation column ALL remaining viewport width so full names + ppm fit
+        target = max(120, avail - others)
+        for c, w in enumerate(nat):
+            want = target if c == flex else w
+            if self.columnWidth(c) != want:
+                self.setColumnWidth(c, want)
+
+    def resizeEvent(self, ev):  # noqa: N802 (Qt API)
+        super().resizeEvent(ev)
+        self._fit_columns()
+
 
 class RegionList(QtWidgets.QListWidget):
     """Region list whose left-most eye glyph toggles visibility on click.
@@ -94,155 +165,256 @@ class RegionList(QtWidgets.QListWidget):
 
 
 # Palette-driven styling so the dock reads cleanly in both light and dark themes:
-# translucent greys adapt to whatever background the theme uses, and text colours
-# come from the active palette rather than hard-coded hex.
+# translucent neutrals and palette() roles adapt to whatever background the theme
+# uses, avoiding hard-coded hex colors that clash on light mode.
 _RIGHT_QSS = """
-QToolButton#sectionHeader {
-    text-align: left;
-    padding: 6px 8px;
-    border: none;
-    border-radius: 5px;
-    font-weight: 600;
-    background: rgba(128,128,128,0.16);
-}
-QToolButton#sectionHeader:hover   { background: rgba(128,128,128,0.30); }
-QToolButton#sectionHeader:pressed { background: rgba(128,128,128,0.22); }
 QFrame#selFeature {
-    border: 1px solid rgba(128,128,128,0.32);
+    border: 1px solid rgba(128,128,128,0.20);
+    border-radius: 8px;
+    background: palette(base);
+}
+QLineEdit#featSearch {
+    border: 1px solid palette(mid);
     border-radius: 6px;
-    background: rgba(128,128,128,0.10);
+    padding: 4px 8px;
+    background: palette(base);
+    color: palette(text);
+}
+QLineEdit#featSearch:focus {
+    border: 1px solid palette(highlight);
+}
+QLabel#featSearchCount {
+    color: palette(placeholder-text);
+    font-size: 11px;
+    padding: 0 2px;
 }
 QTableWidget#featTable, QListWidget#regionList, QListWidget#spectraList {
-    border: 1px solid rgba(128,128,128,0.25);
-    border-radius: 4px;
+    border: 1px solid rgba(128,128,128,0.20);
+    border-radius: 8px;
 }
 QLabel#datasetBanner {
-    padding: 6px 8px;
-    border: 1px solid rgba(128,128,128,0.22);
-    border-radius: 5px;
-    background: rgba(128,128,128,0.10);
+    padding: 8px 10px;
+    border: 1px solid rgba(128,128,128,0.20);
+    border-radius: 8px;
+    background: palette(base);
+}
+QLabel#flistStatus {
+    color: palette(window-text);
+    font-weight: 600;
 }
 """
 
-# A visible, grabbable grip on the central splitter handle — so the divider reads as a
-# drag target and, once the right panel is dragged shut against the edge, the collapsed
-# handle is still easy to find and drag back open.
+# The central splitter's handle: a single hairline (no grey slab), but a few pixels wide so
+# it is still an easy drag target — and once the inspector is dragged shut against the edge
+# the collapsed handle stays findable. It lights up in the accent on hover.
 _SPLIT_QSS = """
 QSplitter#centerSplit::handle:horizontal {
-    width: 8px;
-    background: rgba(128,128,128,0.16);
-    border-left: 1px solid rgba(128,128,128,0.28);
-    border-right: 1px solid rgba(128,128,128,0.28);
+    width: 5px;
+    background: transparent;
+    border-left: 1px solid rgba(128,128,128,0.22);
 }
-QSplitter#centerSplit::handle:horizontal:hover { background: rgba(128,128,128,0.34); }
+QSplitter#centerSplit::handle:horizontal:hover {
+    border-left: 2px solid palette(highlight);
+}
 """
 
 
-class _CollapsibleSection(QtWidgets.QWidget):
-    """A titled section whose body collapses to just its header bar when the
-    header is clicked — lets the user fold away panels they aren't using."""
+class _InspectorPage(QtWidgets.QScrollArea):
+    """One page of the tabbed right-hand inspector (Features · Regions · Samples ·
+    Display). The page gets the inspector's *full* height — no more stacking every
+    section into one long scroll — and scrolls vertically only if its own content needs
+    more room. Horizontal scrolling is off and the panel floor tracks the widest page's
+    minimum, so nothing is ever clipped sideways.
 
-    def __init__(self, title, expanded=True, on_toggle=None, parent=None):
+    API-compatible with the old collapsible section: ``body`` / ``body_layout`` take the
+    content, and ``header`` (a hidden checkable button) + :meth:`is_expanded` mean "this is
+    the page on screen" — checking the header brings the page forward, so callers that
+    used to expand a section (e.g. *reveal the Samples panel*) keep working unchanged."""
+
+    def __init__(self, title, on_toggle=None, parent=None, *, expanded=True):
         super().__init__(parent)
+        self.title = title
         self._on_toggle = on_toggle
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-        self.header = QtWidgets.QToolButton()
+        self._activate = None                 # set by the inspector: bring this page forward
+        self.setWidgetResizable(True)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.header = QtWidgets.QToolButton(self)
         self.header.setObjectName("sectionHeader")
         self.header.setText(title)
         self.header.setCheckable(True)
         self.header.setChecked(expanded)
-        self.header.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-        self.header.setArrowType(QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow)
-        self.header.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.header.hide()                    # the inspector's tab bar is the visible header
         self.header.toggled.connect(self._toggled)
         self.body = QtWidgets.QWidget()
+        self.body.setObjectName("inspectorBody")
         self.body_layout = QtWidgets.QVBoxLayout(self.body)
-        self.body_layout.setContentsMargins(4, 4, 4, 6)
-        self.body_layout.setSpacing(5)
-        self.body.setVisible(expanded)
-        lay.addWidget(self.header)
-        lay.addWidget(self.body)
+        self.body_layout.setContentsMargins(10, 10, 10, 10)
+        self.body_layout.setSpacing(8)
+        self.setWidget(self.body)
+        self.viewport().setAutoFillBackground(False)
+        self.body.setAutoFillBackground(False)
 
     def is_expanded(self):
         return self.header.isChecked()
 
     def _toggled(self, on):
-        self.body.setVisible(on)
-        self.header.setArrowType(QtCore.Qt.DownArrow if on else QtCore.Qt.RightArrow)
+        if on and self._activate is not None:
+            self._activate(self)
         if self._on_toggle is not None:
             self._on_toggle()
 
 
+class _LayoutWatch(QtCore.QObject):
+    """Calls ``fn`` whenever a watched widget re-lays out, is shown, or is re-polished."""
+    _TYPES = (QtCore.QEvent.Type.LayoutRequest, QtCore.QEvent.Type.Show,
+              QtCore.QEvent.Type.Polish, QtCore.QEvent.Type.StyleChange,
+              QtCore.QEvent.Type.FontChange)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+
+    def eventFilter(self, obj, ev):  # noqa: N802 (Qt API)
+        if ev.type() in self._TYPES:
+            self._fn()
+        return False
+
+
+# Back-compat name: other mixins (cohortview) build their section through this.
+_CollapsibleSection = _InspectorPage
+
+
 class RightPanelMixin:
     # ----- panel assembly -------------------------------------------------- #
+    _INSPECTOR_ORDER = ("Features", "Regions", "Samples", "Display")
+
     def _build_right_panel(self):
-        """Build the persistent Display · Regions · Features panel and place it as the
-        right pane of the central splitter. Being a splitter pane (not a dock) means it
-        collapses by dragging the divider to the right edge — and the handle stays grabbable
-        to drag it back open — instead of being a dock you re-summon from a menu."""
-        container = QtWidgets.QWidget()
-        container.setStyleSheet(_RIGHT_QSS)
-        clay = QtWidgets.QVBoxLayout(container)
-        clay.setContentsMargins(5, 5, 5, 5)
-        clay.setSpacing(5)
-        self._right_sections_layout = clay
+        """Build the persistent tabbed inspector — ``Features | Regions | Samples |
+        Display`` — and place it as the right pane of the central splitter. Being a splitter
+        pane (not a dock) means it collapses by dragging the divider to the right edge — and
+        the handle stays grabbable to drag it back open.
 
-        # dataset summary banner — persistent reference data, pinned at the top
-        self.info.setObjectName("datasetBanner")
-        clay.addWidget(self.info)
-        self._build_intake_strip(clay)              # dismissible "suggested settings" strip
-        self._section_index_offset = clay.count()   # sections start after banner + intake strip
+        Each tab is a full-height page: the active panel gets 100% of the inspector's
+        height (the feature table no longer gets shoved below Samples + Display), and the
+        panel floor tracks the widest page so nothing clips horizontally."""
+        panel = QtWidgets.QWidget()
+        panel.setObjectName("inspector")
+        panel.setProperty("ghostZone", True)     # ghost buttons without beating #dangerAction
+        panel.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+        panel.setStyleSheet(_RIGHT_QSS)
+        lay = QtWidgets.QVBoxLayout(panel)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        # Crisp 1-line dataset summary strip pinned above the inspector tabs
+        self._dataset_meta_strip = QtWidgets.QLabel("")
+        self._dataset_meta_strip.setObjectName("datasetMetaStrip")
+        self._dataset_meta_strip.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
+                                               QtWidgets.QSizePolicy.Fixed)
+        self._dataset_meta_strip.hide()
+        lay.addWidget(self._dataset_meta_strip)
+        tabs = QtWidgets.QTabWidget()
+        tabs.setObjectName("inspectorTabs")
+        tabs.setDocumentMode(True)
+        tabs.tabBar().setDrawBase(False)
+        tabs.tabBar().setExpanding(False)
+        tabs.setUsesScrollButtons(False)
+        lay.addWidget(tabs, 1)
+        self.inspector_tabs = tabs
+        self._right_sections = []
 
-        # Order top→bottom: Display, then Regions ABOVE Features — you define a region,
-        # then build/scope a feature list within it, so the panel flows the way the work
-        # does (and the two no longer read as duplicate "pick a list" sections stacked).
-        # The optical backdrop (a once-per-sample setup), the composite-image tools, and
-        # the visible-spectra trace manager no longer live here — they've moved next to the
-        # views they act on: File → Image setup…, the "Composite…" button on the ion-image
-        # toolbar, and the "Traces…" button on the spectrum toolbar (see ion._tab_ion).
-        disp = _CollapsibleSection("Display", on_toggle=self._relayout_right_sections)
-        self._populate_display_section(disp.body_layout)
-        reg = _CollapsibleSection("Regions", on_toggle=self._relayout_right_sections)
-        self._populate_regions_section(reg.body_layout)
-        feat = _CollapsibleSection("Features", on_toggle=self._relayout_right_sections)
+        feat = _InspectorPage("Features", on_toggle=self._relayout_right_sections)
         self._populate_features_section(feat.body_layout)
-        self._right_sections = [disp, reg, feat]
-        for s in self._right_sections:
-            clay.addWidget(s)
-        clay.addStretch(1)                       # absorbs slack; headers pin to the top
-        self._relayout_right_sections()
+        reg = _InspectorPage("Regions", on_toggle=self._relayout_right_sections, expanded=False)
+        self._populate_regions_section(reg.body_layout)
+        disp = _InspectorPage("Display", on_toggle=self._relayout_right_sections, expanded=False)
+        # dataset summary banner + the dismissible "suggested settings" strip lead the
+        # Display page: they describe the data the render settings below act on.
+        self.info.setObjectName("datasetBanner")
+        self.info.setWordWrap(True)
+        disp.body_layout.addWidget(self._inspector_title("Dataset"))
+        disp.body_layout.addWidget(self.info)
+        self._build_intake_strip(disp.body_layout)
+        disp.body_layout.addWidget(self._inspector_title("Render"))
+        self._populate_display_section(disp.body_layout)
+        disp.body_layout.addStretch(1)
+        for page in (feat, reg, disp):
+            self._add_inspector_page(page)
+        tabs.currentChanged.connect(self._sync_inspector_headers)
+        self._sync_inspector_headers()
+        # legacy layout handles (cohortview used to insert the Samples section here)
+        self._right_sections_layout = None
+        self._section_index_offset = 0
 
-        # Scroll the panel rather than squeezing sections: each section keeps its natural
-        # height (so the feature table never overpaints the controls beneath it), and a
-        # short window grows a scrollbar instead of overlapping widgets.
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        scroll.setWidget(container)
-        # Comfortable floor so the feature table never gets crushed when open; the splitter
-        # can still collapse the whole pane to the edge past this floor (setCollapsible).
-        scroll.setMinimumWidth(380)
-        self.right_panel = scroll
+        self.right_panel = panel
         self._right_panel_w = 0          # remembered open width (for re-expand); set on layout
-        # Widen the floor to fit the content + scrollbar so no control row hides behind the
-        # scrollbar at the panel's narrowest. Set it SYNCHRONOUSLY (before the split sizes are
-        # computed), then re-fit once fonts/layout fully settle (display scaling can widen text).
         self._fit_right_panel_floor()
         self._assemble_center_split()
         self._refresh_feature_set_combo()
         QtCore.QTimer.singleShot(0, self._fit_right_panel_floor)
 
+    def _schedule_panel_floor_fit(self):
+        t = getattr(self, "_panel_floor_timer", None)
+        if t is None:
+            t = QtCore.QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(0)
+            t.timeout.connect(self._fit_right_panel_floor)
+            self._panel_floor_timer = t
+        t.start()
+
+    @staticmethod
+    def _inspector_title(text):
+        lbl = QtWidgets.QLabel(text.upper())
+        lbl.setObjectName("inspectorTitle")
+        return lbl
+
+    def _add_inspector_page(self, page):
+        """Insert ``page`` into the inspector at its canonical slot (Features · Regions ·
+        Samples · Display) and wire its legacy ``header`` to bring it forward."""
+        tabs = self.inspector_tabs
+        order = self._INSPECTOR_ORDER
+        rank = order.index(page.title) if page.title in order else len(order)
+        idx = 0
+        for i in range(tabs.count()):
+            other = tabs.widget(i)
+            o_rank = order.index(other.title) if getattr(other, "title", None) in order else len(order)
+            if o_rank < rank:
+                idx = i + 1
+        page._activate = lambda p: self.inspector_tabs.setCurrentWidget(p)
+        # re-fit the width floor whenever a page's content re-lays out (fonts / QSS polish /
+        # a row gaining a widget) so a control can never end up clipped at the right edge
+        if not hasattr(self, "_panel_floor_watch"):
+            self._panel_floor_watch = _LayoutWatch(self._schedule_panel_floor_fit, self)
+        page.widget().installEventFilter(self._panel_floor_watch)
+        tabs.insertTab(idx, page, page.title)
+        self._right_sections.insert(idx, page)
+        self._sync_inspector_headers()
+        self._fit_right_panel_floor()
+        return idx
+
+    def _sync_inspector_headers(self, *_):
+        """Keep each page's (hidden) header checked iff that page is on screen."""
+        tabs = getattr(self, "inspector_tabs", None)
+        if tabs is None:
+            return
+        cur = tabs.currentWidget()
+        for i in range(tabs.count()):
+            page = tabs.widget(i)
+            hdr = getattr(page, "header", None)
+            if hdr is not None and hdr.isChecked() != (page is cur):
+                hdr.blockSignals(True)
+                hdr.setChecked(page is cur)
+                hdr.blockSignals(False)
+
     def _assemble_center_split(self):
-        """Put the analysis views (left) and the right panel in a horizontal splitter and
+        """Put the analysis views (left) and the inspector in a horizontal splitter and
         make it the central widget. The right pane is collapsible, so dragging the divider
         to the edge hides the panel; the handle stays grabbable to drag it back."""
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         split.setObjectName("centerSplit")
         split.setStyleSheet(_SPLIT_QSS)
-        split.setHandleWidth(8)
+        split.setHandleWidth(5)
         split.addWidget(self.tabs)
         split.addWidget(self.right_panel)
         split.setCollapsible(0, False)        # never hide the main view
@@ -251,20 +423,18 @@ class RightPanelMixin:
         split.setStretchFactor(1, 0)
         self.center_split = split
         self.setCentralWidget(split)
-        # Roomy default — about a third of the window, capped — deferred so the layout is
-        # realized and setSizes actually takes effect.
+        # Default width — deferred so the layout is realized and setSizes takes effect.
         QtCore.QTimer.singleShot(0, self._init_center_split_sizes)
 
     def _init_center_split_sizes(self):
-        """Give the right panel a roomy default width (≈⅓, capped) and remember it."""
+        """Give the inspector a calm default width (≈28 %, clamped) and remember it — the
+        canvas stays the hero."""
         split = getattr(self, "center_split", None)
         if split is None:
             return
         total = max(self.width(), 900)
-        # Open roomy enough that the multi-button rows show in full, but never below the
-        # content-aware floor (so the rightmost controls never hide behind the scrollbar).
-        floor = self.right_panel.minimumWidth() if getattr(self, "right_panel", None) else 440
-        right = max(floor, min(580, int(total * 0.36)))
+        floor = self.right_panel.minimumWidth() if getattr(self, "right_panel", None) else 360
+        right = max(floor, min(444, int(total * 0.308)))
         self._right_panel_w = right
         split.setSizes([max(1, total - right), right])
 
@@ -281,36 +451,34 @@ class RightPanelMixin:
             self._right_panel_w = sizes[1]
             split.setSizes([sum(sizes), 0])
         else:                                 # collapsed → restore
-            want = self._right_panel_w or max(440, min(500, int(self.width() * 0.34)))
+            want = self._right_panel_w or max(360, min(440, int(self.width() * 0.28)))
             split.setSizes([max(1, sum(sizes) - want), want])
 
     def _relayout_right_sections(self):
-        """Every section takes its natural height (stretch 0); the trailing spacer soaks
-        up any extra space so headers stay pinned to the top and collapsed sections
-        shrink to just their header. The enclosing QScrollArea handles the case where the
-        sections together need more height than the panel has — it scrolls rather than
-        squeezing a section below its content (which previously overlapped widgets)."""
-        clay = self._right_sections_layout
-        offset = getattr(self, "_section_index_offset", 0)
-        for i in range(len(self._right_sections)):
-            clay.setStretch(offset + i, 0)
-        clay.setStretch(clay.count() - 1, 1)        # trailing spacer absorbs slack
+        """Pages are full-height tabs now — only the width floor needs re-fitting."""
         self._fit_right_panel_floor()
 
     def _fit_right_panel_floor(self):
-        """Keep the right panel's minimum width wide enough that its content AND the vertical
-        scrollbar both fit. Otherwise the rightmost controls — the multi-button rows like the
-        Samples actions (Add region, Import metadata…) — overflow past the viewport and hide
-        behind the scrollbar, unreachable with horizontal scrolling off. The floor tracks the
-        content's own minimumSizeHint, so it adapts to font size / display scaling (wider on
-        Windows at 125–150%) instead of a brittle hard-coded number."""
-        scroll = getattr(self, "right_panel", None)
-        inner = scroll.widget() if scroll is not None else None
-        if inner is None:
+        """Keep the inspector's minimum width wide enough that the widest page's content AND
+        its vertical scrollbar both fit — so no control row ever clips or hides behind the
+        scrollbar (horizontal scrolling is off). Tracks the content's own minimumSizeHint, so
+        it adapts to font size / display scaling instead of a brittle hard-coded number."""
+        panel = getattr(self, "right_panel", None)
+        tabs = getattr(self, "inspector_tabs", None)
+        if panel is None or tabs is None:
             return
-        extent = scroll.verticalScrollBar().sizeHint().width() or 16
-        need = inner.minimumSizeHint().width() + extent + 4    # + frame/slack
-        scroll.setMinimumWidth(max(380, need))
+        need = tabs.tabBar().sizeHint().width() + 8
+        for i in range(tabs.count()):
+            page = tabs.widget(i)
+            body = page.widget() if isinstance(page, QtWidgets.QScrollArea) else page
+            if body is None:
+                continue
+            extent = page.verticalScrollBar().sizeHint().width() if isinstance(
+                page, QtWidgets.QScrollArea) else 0
+            need = max(need, body.minimumSizeHint().width() + (extent or 10) + 2)
+        need = max(320, need)
+        if panel.minimumWidth() != need:
+            panel.setMinimumWidth(need)
 
     def _reset_panel_layout(self):
         """Re-open the right-hand panel at a sensible width — a one-click fix if it was
@@ -386,6 +554,20 @@ class RightPanelMixin:
             cal_html = "lock-mass recalibration applied (not verified)"
         else:
             cal_html = "<span style='color:#888'>not calibrated</span>"
+        strip = getattr(self, "_dataset_meta_strip", None)
+        if strip is not None:
+            pol_short = {"negative": "neg", "positive": "pos"}.get(ds.polarity or "", ds.polarity or "?")
+            cal_short = ("calibrated" if (cal and cal.get("verified"))
+                         else "recalibrated" if cal else "uncalibrated")
+            meta_parts = [f"{ds.n_pixels:,} px ({ds.width}×{ds.height})",
+                          f"m/z {mzlo:.0f}–{mzhi:.0f}", pol_short]
+            if report is not None and report.representation != "unknown":
+                meta_parts.append(report.representation)
+            meta_parts.append(cal_short)
+            meta_txt = " · ".join(meta_parts)
+            strip.setText(meta_txt)
+            strip.setToolTip(f"{os.path.basename(ds.source)} — {meta_txt}")
+            strip.show()
         return (f"<b>{ds.n_pixels:,}</b> pixels · {ds.width}×{ds.height}<br>"
                 f"m/z {mzlo:.1f}–{mzhi:.1f}<br>{' · '.join(bits)}<br>{cal_html}<br>"
                 f"<i>{os.path.basename(ds.source)}</i>")
@@ -508,11 +690,14 @@ class RightPanelMixin:
         self.feat_table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.feat_table.setSortingEnabled(True)
         self.feat_table.verticalHeader().setVisible(False)
+        self.feat_table.verticalHeader().setDefaultSectionSize(26)
         self.feat_table.setShowGrid(False)                  # cleaner
+        self.feat_table.setWordWrap(False)                  # long annotations elide, rows stay even
+        self.feat_table.setTextElideMode(QtCore.Qt.ElideRight)
         self.feat_table.setAlternatingRowColors(True)       # adapts to the palette
         self.feat_table.setMinimumHeight(320)     # ~11 rows; scrolls internally for more
         hh = self.feat_table.horizontalHeader()
-        hh.setStretchLastSection(True)
+        hh.setStretchLastSection(False)
         hh.setHighlightSections(False)
         self.feat_table.setMouseTracking(True)              # emit cellEntered on hover
         self.feat_table.viewport().setMouseTracking(True)
@@ -550,32 +735,21 @@ class RightPanelMixin:
         # --- active-list summary banner sits right above the table ----------
         self.flist_status = QtWidgets.QLabel()
         self.flist_status.setWordWrap(True)
-        self.flist_status.setStyleSheet("font-weight: 600;")
-        v.addWidget(self.flist_status)
+        self.flist_status.setObjectName("flistStatus")
 
-        # --- pick + identify + filter (compact, single row) -----------------
-        tb = QtWidgets.QHBoxLayout()
+        # --- pick + identify (compact action row) ---------------------------
+        tb = FlowLayout(spacing=2)
         b_pick = QtWidgets.QPushButton("Find peaks…")
         b_pick.setIcon(icon("find"))
         b_pick.setToolTip("Detect peaks → build the working feature set (P). "
                           "Opens the picking settings.")
         b_pick.clicked.connect(self._open_pick_dialog)
         tb.addWidget(b_pick)
-        b_build = QtWidgets.QPushButton("Identify lipids")
+        b_build = QtWidgets.QPushButton("Identify")
         b_build.setIcon(icon("run"))
         b_build.setToolTip("Annotate every feature as a lipid (with FDR)")
         b_build.clicked.connect(self.do_feature_list)
         tb.addWidget(b_build)
-        self.feat_filter = QtWidgets.QLineEdit()
-        self.feat_filter.setPlaceholderText("filter m/z, lipid, class…")
-        self.feat_filter.setClearButtonEnabled(True)
-        self.feat_filter.textChanged.connect(self._apply_feature_filter)
-        tb.addWidget(self.feat_filter, 1)
-        self.feat_idonly = QtWidgets.QCheckBox("id'd")
-        self.feat_idonly.setToolTip("Show only identified features")
-        self.feat_idonly.toggled.connect(self._apply_feature_filter)
-        tb.addWidget(self.feat_idonly)
-        v.addLayout(tb)
 
         # --- unified feature-set selector: one dropdown answers "what set am I
         #     looking at?" — working scopes (All slide / per-region samples) up top,
@@ -591,11 +765,10 @@ class RightPanelMixin:
             "features (find peaks with a region selected), or a saved list (★).")
         self.feat_set_combo.activated.connect(self._on_feature_set_activated)
         set_row.addWidget(self.feat_set_combo, 1)
-        v.addLayout(set_row)
 
         # --- display row: color overlay (all visible) · per-feature color. The colormap
         #     picker now lives on the ion-image toolbar (it drives the single-ion render). ---
-        disp = QtWidgets.QHBoxLayout()
+        disp = FlowLayout(spacing=4)
         self.color_overlay_chk = QtWidgets.QCheckBox("Color overlay")
         self.color_overlay_chk.setToolTip(
             "Show all eye-on features at once as an additive colour composite — each "
@@ -620,14 +793,13 @@ class RightPanelMixin:
                                        "colour-vision-safe overlay preset or a categorical palette")
         self.b_feat_palette.setMenu(self._build_palette_menu())
         disp.addWidget(self.b_feat_palette)
-        disp.addStretch(1)
-        v.addLayout(disp)
 
         # --- current-selection chip: shows the feature the spectrum/table is pointed
         #     at and an ✕ to deselect it (clears the cursor, halo + table highlight).
         #     Mirrors the Esc shortcut for users who'd rather click. Kept compact and
         #     pinned right above the table so "what am I looking at?" is always visible.
         selchip = QtWidgets.QHBoxLayout()
+        selchip.setContentsMargins(0, 0, 0, 0)
         selchip.setSpacing(4)
         self.feat_sel_chip = self._muted(QtWidgets.QLabel("No feature selected"))
         self.feat_sel_chip.setToolTip("The feature currently driving the spectrum cursor and ion image")
@@ -640,11 +812,35 @@ class RightPanelMixin:
         self.feat_deselect_btn.setText("")
         self.feat_deselect_btn.setAccessibleName("Deselect feature")
         self.feat_deselect_btn.setAutoRaise(True)
+        self.feat_deselect_btn.setFixedSize(22, 22)
         self.feat_deselect_btn.setToolTip("Deselect — clear the current feature (same as Esc)")
         self.feat_deselect_btn.setEnabled(False)
         self.feat_deselect_btn.clicked.connect(self._deselect_feature)
         selchip.addWidget(self.feat_deselect_btn)
-        v.addLayout(selchip)
+
+        # --- instant feature search / filter bar (directly above feat_table) ---
+        search_row = QtWidgets.QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(5)
+        self.feat_search = QtWidgets.QLineEdit()
+        self.feat_search.setObjectName("featSearch")
+        self.feat_search.setPlaceholderText("Filter features (name, class, m/z)…")
+        self.feat_search.setClearButtonEnabled(True)
+        self.feat_search.setToolTip(
+            "Live-filter visible rows by m/z, lipid name/annotation, class, or adduct "
+            "(non-destructive — never modifies the feature list or selection).")
+        self.feat_search.textChanged.connect(self._apply_feature_filter)
+        # Back-compat alias so features.py and existing callers reach the same search box.
+        self.feat_filter = self.feat_search
+        search_row.addWidget(self.feat_search, 1)
+        self.feat_search_count = self._muted(QtWidgets.QLabel(""))
+        self.feat_search_count.setObjectName("featSearchCount")
+        self.feat_search_count.setVisible(False)
+        search_row.addWidget(self.feat_search_count)
+        self.feat_idonly = QtWidgets.QCheckBox("id'd")
+        self.feat_idonly.setToolTip("Show only identified features")
+        self.feat_idonly.toggled.connect(self._apply_feature_filter)
+        search_row.addWidget(self.feat_idonly)
 
         # The flat per-ion table and the class-grouped lipid tree share one slot: a
         # loaded ◆ lipid list shows the tree (classes → ions, each class acting as one
@@ -652,14 +848,16 @@ class RightPanelMixin:
         # table, _load_lipid_list flips to the tree (see LipidTreeMixin).
         self.feat_stack = QtWidgets.QStackedWidget()
         self.feat_stack.addWidget(self.feat_table)            # page 0: flat per-ion table
+        self._feat_empty = common.table_placeholder(
+            self.feat_table, "No features yet\n\nFind peaks… (P) detects the working feature "
+                             "set from the mean spectrum.")
         self.feat_stack.addWidget(self._build_lipid_tree())   # page 1: class-grouped tree
-        v.addWidget(self.feat_stack, 1)
 
         # --- show/hide-all eye, right below the feature box -----------------
         # One "Toggle all" flip-flop meant you could not say what a click would do without
         # first reading every eye in the list. Say it explicitly instead, and show the count —
         # a long, part-hidden list must not be able to lie about what the analyses will see.
-        toggle_row = QtWidgets.QHBoxLayout()
+        toggle_row = FlowLayout(spacing=2)
         _excl = ("Hidden features are excluded from segmentation, ROI stats, components, "
                  "and every other analysis.")
         for text, tip, want in (
@@ -672,7 +870,7 @@ class RightPanelMixin:
             # findChildren by label alone would reach the lipid tree's or the regions menu's.
             b.setObjectName("featVis" + text.replace(" ", ""))
             if text == "Show all":
-                b.setIcon(eye_icon("#9a9a9a", True))
+                b.setIcon(icon("eye"))
             toggle_row.addWidget(b)
         b_clear = QtWidgets.QPushButton("Clear")
         b_clear.setIcon(icon("remove"))
@@ -681,25 +879,25 @@ class RightPanelMixin:
                            "(or restored with ⌘Z).")
         b_clear.clicked.connect(self._clear_features)
         toggle_row.addWidget(b_clear)
-        toggle_row.addStretch(1)
         self.feat_visible_count = self._muted(QtWidgets.QLabel(""))
-        toggle_row.addWidget(self.feat_visible_count)
-        v.addLayout(toggle_row)
+        self.feat_visible_count.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
 
         # --- identification detail (muted, below the table) -----------------
         self.feat_info = self._muted(QtWidgets.QLabel("Find peaks, then identify lipids."))
         self.feat_info.setWordWrap(True)
-        v.addWidget(self.feat_info)
 
         # --- selected feature (driven by the highlighted spectrum peak) -----
         selbox = QtWidgets.QFrame()
         selbox.setObjectName("selFeature")
         sel = QtWidgets.QVBoxLayout(selbox)
-        sel.setContentsMargins(8, 6, 8, 6)
-        sel.setSpacing(4)
+        sel.setContentsMargins(10, 9, 10, 10)
+        sel.setSpacing(6)
+        # Compact card header: single status label + deselect ✕ (no duplicate ion banner!)
+        sel.addLayout(selchip)
         self.sel_feature_label = QtWidgets.QLabel(
             "No feature selected — click a peak in the spectrum.")
         self.sel_feature_label.setWordWrap(True)
+        self.sel_feature_label.hide()             # kept alive for callers; selchip leads the card
         sel.addWidget(self.sel_feature_label)
         selrow = QtWidgets.QHBoxLayout()
         self.add_feature_btn = QtWidgets.QPushButton("Add to list")
@@ -727,9 +925,10 @@ class RightPanelMixin:
                                            "so 90% here maps consistently). Drag the low/high handles, or "
                                            "type exact values, to set the displayed range for this feature. "
                                            "The image reloads once you let go / press Enter.")
-        # Re-render only on a *committed* edit (drag release / typed value), so dragging the
-        # window stays smooth instead of re-rendering the ion image on every pixel of motion.
-        self.feat_window_slider.editingFinished.connect(lambda *_: self._feat_window_changed())
+        # Re-render only on a *committed* edit (drag release / typed value), debounced via
+        # a short restartable timer so rapid clicks/edits coalesce into one redraw.
+        self.feat_window_slider.editingFinished.connect(
+            lambda *_: self._schedule_feat_window_changed())
         winrow.addWidget(self.feat_window_slider, 1)
         sel.addLayout(winrow)
         self.feat_apply_all_chk = QtWidgets.QCheckBox("Apply window to all in current view")
@@ -738,16 +937,12 @@ class RightPanelMixin:
             "shown in the list (after filtering). Off: it applies to the selected rows, "
             "or just the active feature.")
         sel.addWidget(self.feat_apply_all_chk)
-        v.addWidget(selbox)
 
         # --- save / manage the current set (the selector above does the loading) ---
-        mng = QtWidgets.QHBoxLayout()
-        mng.addStretch(1)
         b_save = QtWidgets.QPushButton("Save as…")
         b_save.setIcon(icon("save"))
         b_save.setToolTip("Save the current working features as a new named list (★)")
         b_save.clicked.connect(self._save_feature_list_as)
-        mng.addWidget(b_save)
         edit_btn = QtWidgets.QToolButton()
         edit_btn.setIcon(icon("overflow"))
         edit_btn.setText("")
@@ -781,8 +976,24 @@ class RightPanelMixin:
         menu.addAction("Export CSV (with analyses)…", self.export_features).setIcon(icon("export"))
         menu.addAction("Export methods report…", self.export_methods).setIcon(icon("export"))
         edit_btn.setMenu(menu)
-        mng.addWidget(edit_btn)
-        v.addLayout(mng)
+        edit_btn.setObjectName("featMoreBtn")             # ghost ⋯ overflow (not a dropdown pill)
+
+        # --- assemble: header → set → actions → search → TABLE (stretch) → visibility →
+        #     selection card → display. The table is the hero; chrome hugs it.
+        set_row.addWidget(edit_btn)
+        tb.addWidget(b_save)
+        self.feat_table.setMinimumHeight(180)
+        head_row = QtWidgets.QHBoxLayout()
+        head_row.setSpacing(8)
+        head_row.addWidget(self.flist_status, 1)
+        head_row.addWidget(self.feat_visible_count)
+        for item in (head_row, set_row, tb, search_row):
+            (v.addLayout if isinstance(item, QtWidgets.QLayout) else v.addWidget)(item)
+        v.addWidget(self.feat_stack, 1)
+        v.addLayout(toggle_row)
+        v.addLayout(disp)
+        v.addWidget(selbox)
+        v.addWidget(self.feat_info)
 
     # ----- Composite ion-image tools (homed in the ion-toolbar dialog) ----- #
     def _populate_composite_section(self, v):
@@ -863,6 +1074,9 @@ class RightPanelMixin:
         self.region_list.setDropIndicatorShown(True)
         self.region_list.reordered.connect(self._region_sync_order)
         v.addWidget(self.region_list, 1)
+        self._region_empty = common.table_placeholder(
+            self.region_list, "No regions yet\n\nTurn on Draw ROI, outline tissue on the ion "
+                              "image, then Add ROI — or group segmentation clusters.")
 
         # --- primary actions stay visible; the rest fold into a "More ⚙" popover so the
         #     panel reads as two clear steps (draw → build) instead of a wall of buttons ---
@@ -1103,10 +1317,25 @@ class RightPanelMixin:
         p = self._peak_for_mz(self.active_mz)
         return [p] if p is not None else []
 
+    def _schedule_feat_window_changed(self):
+        """Debounce slider-driven window edits with a short restartable timer (70 ms) so
+        rapid arrow-key / spinbox / drag commits coalesce into a single ion-image redraw."""
+        t = getattr(self, "_feat_window_timer", None)
+        if t is None:
+            t = QtCore.QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self._feat_window_changed)
+            self._feat_window_timer = t
+        t.start(70)
+
     def _feat_window_changed(self):
         """The intensity window was edited → store it on the target feature(s) and
         re-render. Edits one feature by default, or a whole batch when several rows are
-        selected / 'apply to all' is on (see :meth:`_window_target_peaks`)."""
+        selected / 'apply to all' is on (see :meth:`_window_target_peaks`). Direct calls
+        apply immediately and cancel any pending debounce timer."""
+        t = getattr(self, "_feat_window_timer", None)
+        if t is not None and t.isActive():
+            t.stop()
         lo, hi = self.feat_window_slider.values()
         targets = self._window_target_peaks()
         if not targets:
@@ -1115,6 +1344,70 @@ class RightPanelMixin:
             p["lo"], p["hi"] = float(lo), float(hi)
         self.refresh_ion_image()
         self._mark_dirty()                        # per-feature window is saved on the peak
+
+    # ----- instant feature search / filter --------------------------------- #
+    def _filter_feature_table(self):
+        """Live-filter visible rows in ``feat_table`` by substring against m/z,
+        lipid name/annotation, class, or adduct (plus the optional ``id'd`` toggle).
+
+        Non-destructive: never mutates ``self.peaks`` or clears table selections.
+        Updates the subtle match-count readout beside the search input when active,
+        and resets cleanly when cleared or when the feature list changes."""
+        t = getattr(self, "feat_table", None)
+        if t is None:
+            return
+        box = getattr(self, "feat_search", None) or getattr(self, "feat_filter", None)
+        text = box.text().strip().lower() if box is not None else ""
+        id_chk = getattr(self, "feat_idonly", None)
+        idonly = bool(id_chk is not None and id_chk.isChecked())
+
+        # Index peak dicts by 4-dp m/z so class / adduct / label_override match even
+        # when the table is in its 4-column un-annotated layout.
+        by_mz = {}
+        for p in (getattr(self, "peaks", None) or []):
+            if "mz" in p:
+                try:
+                    by_mz.setdefault(round(float(p["mz"]), 4), p)
+                except (TypeError, ValueError):
+                    pass
+
+        total = t.rowCount()
+        matched = 0
+        for r in range(total):
+            show = True
+            if idonly:
+                lip = t.item(r, 1)
+                if lip is None or not lip.text().strip() or lip.text().strip() == "—":
+                    show = False
+            if show and text:
+                hit = any(
+                    text in t.item(r, c).text().lower()
+                    for c in range(t.columnCount())
+                    if t.item(r, c) is not None
+                )
+                if not hit:
+                    mz = self._feat_mz_at(r) if hasattr(self, "_feat_mz_at") else None
+                    p = by_mz.get(round(mz, 4)) if mz is not None else None
+                    if p is not None:
+                        for key in ("lipid", "class", "lipid_class", "adduct", "label_override", "note"):
+                            val = p.get(key)
+                            if val and text in str(val).lower():
+                                hit = True
+                                break
+                show = hit
+            t.setRowHidden(r, not show)
+            if show:
+                matched += 1
+
+        lbl = getattr(self, "feat_search_count", None)
+        if lbl is not None:
+            active = bool(text or idonly)
+            if active:
+                lbl.setText(f"{matched}/{total}")
+                lbl.setVisible(True)
+            else:
+                lbl.setText("")
+                lbl.setVisible(False)
 
     # ----- selected-feature interaction ------------------------------------ #
     def _update_selected_feature_ui(self):
@@ -1135,6 +1428,7 @@ class RightPanelMixin:
             if chip is not None:
                 chip.setText("No feature selected")
                 chip.setStyleSheet(MUTED_QSS)
+                chip.setToolTip("The feature currently driving the spectrum cursor and ion image")
             if chip_btn is not None:
                 chip_btn.setEnabled(False)
             return
@@ -1143,9 +1437,10 @@ class RightPanelMixin:
         in_list = self._mz_in_list(mz)
         self.sel_feature_label.setText(f"<b>Selected:</b> m/z {mz:.4f}<br>{lab}")
         if chip is not None:
-            chip.setText(f"Selected: m/z {mz:.4f} · {lab}")
-            chip.setStyleSheet("font-weight: 600;")
-            chip.setToolTip(f"m/z {mz:.4f} · {lab}")
+            full = f"m/z {mz:.4f} · {lab}"
+            chip.setText("Selected ion controls")
+            chip.setStyleSheet("font-weight: 600; font-size: 11px;")
+            chip.setToolTip(full)
         if chip_btn is not None:
             chip_btn.setEnabled(True)
         self.add_feature_btn.setEnabled(self.ds is not None and not in_list)
@@ -1255,6 +1550,8 @@ class RightPanelMixin:
         t.resizeColumnToContents(0)
         if t.columnWidth(0) < 96:
             t.setColumnWidth(0, 96)
+        if hasattr(t, "_fit_columns"):
+            t._fit_columns()                          # re-fit: the long column elides to width
         self._refresh_feature_visible_count()
 
     def _feat_visibility_changed(self, item):
@@ -1399,6 +1696,9 @@ class RightPanelMixin:
             placeholder.setFlags(QtCore.Qt.NoItemFlags)
             lst.addItem(placeholder)
         lst.blockSignals(False)
+        leg = getattr(self.spectrum.getPlotItem(), "legend", None)
+        if leg is not None:
+            leg.setVisible(len(seen) > 1)
 
     def _spectra_item_changed(self, item):
         it = item.data(QtCore.Qt.UserRole)
@@ -1431,7 +1731,11 @@ class RightPanelMixin:
     def _sync_feature_consumers(self):
         summary = self._features_summary()
         if getattr(self, "flist_status", None) is not None:
-            self.flist_status.setText("▶ " + summary)
+            self.flist_status.setText(summary)
+        info = getattr(self, "feat_info", None)
+        if info is not None:
+            stale = info.text() == "Find peaks, then identify lipids."
+            info.setVisible(not (bool(self.peaks) and stale))
         for lbl in getattr(self, "_feature_consumer_labels", []):
             try:
                 lbl.setText(summary)

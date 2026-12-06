@@ -304,3 +304,45 @@ def test_match_normalizes_query_once(monkeypatch):
     specmatch.match_spectrum_to_library(query, lib, require_precursor=False)
     # 1 query normalize + 1 per reference = 6 (was 3 + 3*5 = 18 before the dedup).
     assert calls["n"] == 1 + len(lib)
+
+
+def test_precursor_binary_search_index_matches_linear_scan():
+    """LibraryIndex + cached searchsorted matching equals brute-force precursor scan."""
+    rng = np.random.default_rng(123)
+    # Deliberately unsorted precursors including exact boundary hits and duplicates
+    precursors = [800.0, 500.0, 700.02, 700.0, 700.0, 699.98, 700.021, 699.979, 900.0]
+    lib = [
+        _ref(f"R{i}", p, [100.0 + i, 200.0, 300.0], [10.0, 5.0, 2.0])
+        for i, p in enumerate(precursors)
+    ]
+    # Add random background entries
+    for i in range(100):
+        p = float(rng.uniform(300.0, 1100.0))
+        lib.append(_ref(f"BG{i}", p, [150.0, 250.0], [1.0, 1.0]))
+
+    query = _spec(700.0, [103.0, 200.0, 300.0], [10.0, 5.0, 2.0])
+    tol = 0.02
+    hits_idx = specmatch.match_spectrum_to_library(
+        query, lib, precursor_tol_da=tol, top_n=0, require_precursor=True
+    )
+    hits_explicit = specmatch.match_spectrum_to_library(
+        query, specmatch.LibraryIndex(lib), precursor_tol_da=tol, top_n=0, require_precursor=True
+    )
+    # Reference: filter manually and run with require_precursor=False
+    filtered = [r for r in lib if abs(r.precursor - query.precursor) <= tol]
+    hits_ref = specmatch.match_spectrum_to_library(
+        query, filtered, precursor_tol_da=tol, top_n=0, require_precursor=False
+    )
+    assert [(h.ref.name, h.score, h.n_matched) for h in hits_idx] == [
+        (h.ref.name, h.score, h.n_matched) for h in hits_ref
+    ]
+    assert [(h.ref.name, h.score, h.n_matched) for h in hits_explicit] == [
+        (h.ref.name, h.score, h.n_matched) for h in hits_ref
+    ]
+
+    # Mutating the library list invalidates the cached index
+    lib.append(_ref("NEW_EXACT", 700.0, [103.0, 200.0, 300.0], [10.0, 5.0, 2.0]))
+    hits_after = specmatch.match_spectrum_to_library(
+        query, lib, precursor_tol_da=tol, top_n=0, require_precursor=True
+    )
+    assert "NEW_EXACT" in {h.ref.name for h in hits_after}

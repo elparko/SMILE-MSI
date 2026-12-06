@@ -338,12 +338,17 @@ def train_ion_encoder(ds, peaks, *, dim: int = 32, epochs: int = 30, batch_size:
         if progress:
             progress(f"epoch {ep + 1}/{int(epochs)} — loss {final_loss:.4f}")
 
-    # Embed every ion's *clean* (un-augmented) image; L2-normalize so cosine == dot.
+    # Embed every ion's *clean* (un-augmented) image in batches to avoid OOM on large slides;
+    # L2-normalize so cosine == dot.
     model.eval()
+    infer_bs = max(1, int(batch_size))
+    vecs = np.empty((n_ions, int(dim)), dtype=np.float64)
     with torch.no_grad():
-        clean = stack.reshape(n_ions, 1, H, W).astype(np.float32)
-        z, _ = model(torch.from_numpy(clean))
-        vecs = z.detach().numpy().astype(np.float64)
+        for s in range(0, n_ions, infer_bs):
+            e = min(n_ions, s + infer_bs)
+            chunk = np.ascontiguousarray(stack[s:e].reshape(e - s, 1, H, W), dtype=np.float32)
+            z, _ = model(torch.from_numpy(chunk))
+            vecs[s:e] = z.detach().numpy().astype(np.float64)
     nrm = np.linalg.norm(vecs, axis=1, keepdims=True)
     nrm[nrm == 0] = 1.0
     vecs = (vecs / nrm).astype(np.float32)

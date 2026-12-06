@@ -21,6 +21,7 @@ from __future__ import annotations
 from PySide6 import QtCore, QtWidgets
 
 from .. import profiles
+from ..constants import DEFAULT_TOL_PPM
 from . import filedialogs
 from .common import (CheckList, install_table_export, note, section_title,
                      NoScrollComboBox, NoScrollSpinBox)
@@ -214,10 +215,12 @@ class CoMapDialog(QtWidgets.QDialog):
         # cross_modality_correlation supports pearson / spearman; cosine → pearson here.
         corr_method = method if method in ("pearson", "spearman") else "pearson"
         mask = self._region_mask()
+        tol_ppm = float(getattr(self.main, "ppm", DEFAULT_TOL_PPM) or DEFAULT_TOL_PPM)
         try:
             res = comap.cross_modality_correlation(
                 self.main.ds, peaks, grid, transform=None,
-                method=corr_method, mask=mask, min_pixels=self._min_pixels())
+                tol_ppm=tol_ppm, method=corr_method, mask=mask,
+                min_pixels=self._min_pixels())
         except ValueError as e:                  # too few overlapping pixels, etc.
             self.status.setText(str(e))
             return
@@ -234,7 +237,7 @@ class CoMapDialog(QtWidgets.QDialog):
                     "modality_source": grid.source,
                     "n_features": grid.n_features,
                     "method": corr_method,
-                    "tol_ppm": 50.0,
+                    "tol_ppm": tol_ppm,
                     "norm": "tic",
                     "transform": "identity",
                     "n_pixels": int(res.n_pixels),

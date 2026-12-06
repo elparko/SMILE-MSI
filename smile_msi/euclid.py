@@ -70,12 +70,25 @@ tables, regions, run history and scripting all work unchanged.
 from __future__ import annotations
 
 import itertools
+import math
 import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from . import backspin
+
+_NUMBA_CACHE: dict = {}
+
+
+def _get_njit():
+    if "njit" not in _NUMBA_CACHE:
+        try:
+            from numba import njit
+            _NUMBA_CACHE["njit"] = njit
+        except Exception:  # noqa: BLE001
+            _NUMBA_CACHE["njit"] = None
+    return _NUMBA_CACHE["njit"]
 
 # The learn_euclid_clustering arguments of EUCLID's tutorial run. ``max_levels`` counts levels
 # (EUCLID's max_depth=5 lets a split happen at levels 0..5, i.e. up to six levels, which is why
@@ -118,6 +131,48 @@ def modularity(A: np.ndarray, labels: np.ndarray, resolution: float = 1.0) -> fl
     return float(q)
 
 
+def _louvain_sweep_impl(G, k, diag, comm, tot, perm, resolution, m2):
+    N = G.shape[0]
+    w = np.zeros(N, dtype=np.float64)
+    moved = False
+    inv_m2 = resolution / m2
+    for idx in range(N):
+        i = perm[idx]
+        ci = comm[i]
+        ki = k[i]
+        tot[ci] -= ki
+        for c in range(N):
+            w[c] = 0.0
+        for j in range(N):
+            w[comm[j]] += G[i, j]
+        w[ci] -= diag[i]
+        coef = inv_m2 * ki
+        best = 0
+        best_gain = w[0] - coef * tot[0]
+        for c in range(1, N):
+            g = w[c] - coef * tot[c]
+            if g > best_gain:
+                best_gain = g
+                best = c
+        ci_gain = w[ci] - coef * tot[ci]
+        if best_gain <= ci_gain + 1e-12:
+            best = ci
+        comm[i] = best
+        tot[best] += ki
+        if best != ci:
+            moved = True
+    return moved
+
+
+def _get_louvain_sweep():
+    if "louvain_sweep" not in _NUMBA_CACHE:
+        njit = _get_njit()
+        _NUMBA_CACHE["louvain_sweep"] = (
+            njit(cache=True)(_louvain_sweep_impl) if njit is not None else None
+        )
+    return _NUMBA_CACHE["louvain_sweep"]
+
+
 def louvain(A: np.ndarray, resolution: float = 1.0, seed: int = 0, max_passes: int = 50) -> np.ndarray:
     """Louvain optimisation of the resolution-scaled modularity ``Σ_ij [A_ij − γ k_i k_j / 2m]
     δ(c_i, c_j)`` on a dense weighted graph (the objective scanpy's Leiden optimises with
@@ -131,28 +186,34 @@ def louvain(A: np.ndarray, resolution: float = 1.0, seed: int = 0, max_passes: i
         return np.arange(n)
     rng = np.random.default_rng(seed)
     node_comm = np.arange(n)
-    G = A.copy()
+    G = np.ascontiguousarray(A, dtype=np.float64)
+    sweep_nb = _get_louvain_sweep()
+    res_f = float(resolution)
     for _ in range(max_passes):
         N = G.shape[0]
-        k = G.sum(1)
-        comm = np.arange(N)
+        k = np.ascontiguousarray(G.sum(1), dtype=np.float64)
+        comm = np.arange(N, dtype=np.int64)
         tot = k.copy()
-        diag = np.diag(G).copy()
+        diag = np.ascontiguousarray(np.diag(G), dtype=np.float64)
         for _sweep in range(100):
-            moved = False
-            for i in rng.permutation(N):
-                ci = comm[i]
-                tot[ci] -= k[i]
-                w = np.bincount(comm, weights=G[i], minlength=N)
-                w[ci] -= diag[i]
-                gain = w - resolution * k[i] * tot / m2
-                best = int(np.argmax(gain))
-                if gain[best] <= gain[ci] + 1e-12:
-                    best = ci
-                comm[i] = best
-                tot[best] += k[i]
-                if best != ci:
-                    moved = True
+            perm = np.ascontiguousarray(rng.permutation(N), dtype=np.int64)
+            if sweep_nb is not None:
+                moved = bool(sweep_nb(G, k, diag, comm, tot, perm, res_f, m2))
+            else:
+                moved = False
+                for i in perm:
+                    ci = comm[i]
+                    tot[ci] -= k[i]
+                    w = np.bincount(comm, weights=G[i], minlength=N)
+                    w[ci] -= diag[i]
+                    gain = w - res_f * k[i] * tot / m2
+                    best = int(np.argmax(gain))
+                    if gain[best] <= gain[ci] + 1e-12:
+                        best = ci
+                    comm[i] = best
+                    tot[best] += k[i]
+                    if best != ci:
+                        moved = True
             if not moved:
                 break
         uniq, relab = np.unique(comm, return_inverse=True)
@@ -161,7 +222,7 @@ def louvain(A: np.ndarray, resolution: float = 1.0, seed: int = 0, max_passes: i
             break
         P = np.zeros((N, uniq.size))
         P[np.arange(N), relab] = 1.0
-        G = P.T @ G @ P
+        G = np.ascontiguousarray(P.T @ G @ P, dtype=np.float64)
     _, out = np.unique(node_comm, return_inverse=True)
     return out.astype(int)
 
@@ -287,6 +348,74 @@ def seeded_nmf(X, *, gamma_range=GAMMA_RANGE, n_gamma: int = N_GAMMA, alpha: flo
 # --------------------------------------------------------------------------- #
 # Harmony (Korsunsky et al. 2019)
 # --------------------------------------------------------------------------- #
+def _harmony_blocks_impl(R, scale, bidx, order, blk_starts, blk_ends, E, O, Pr_b, theta_v):
+    """Numba block update for Harmony soft k-means without dense one-hot batch matrices."""
+    K = R.shape[0]
+    B = Pr_b.shape[0]
+    n_blk = blk_starts.shape[0]
+    old_sum = np.empty(K, dtype=np.float64)
+    new_sum = np.empty(K, dtype=np.float64)
+    old_b = np.empty((K, B), dtype=np.float64)
+    new_b = np.empty((K, B), dtype=np.float64)
+    pen = np.empty((K, B), dtype=np.float64)
+    tmp = np.empty(K, dtype=np.float64)
+
+    for bi in range(n_blk):
+        s = blk_starts[bi]
+        e = blk_ends[bi]
+        if s >= e:
+            continue
+        for k in range(K):
+            old_sum[k] = 0.0
+            new_sum[k] = 0.0
+            for b in range(B):
+                old_b[k, b] = 0.0
+                new_b[k, b] = 0.0
+        for idx in range(s, e):
+            i = order[idx]
+            b = bidx[i]
+            for k in range(K):
+                val = R[k, i]
+                old_sum[k] += val
+                old_b[k, b] += val
+        for k in range(K):
+            sk = old_sum[k]
+            for b in range(B):
+                E[k, b] -= sk * Pr_b[b]
+                O[k, b] -= old_b[k, b]
+                pen[k, b] = ((E[k, b] + 1.0) / (O[k, b] + 1.0)) ** theta_v[b]
+        for idx in range(s, e):
+            i = order[idx]
+            b = bidx[i]
+            col_sum = 0.0
+            for k in range(K):
+                v = scale[k, i] * pen[k, b]
+                tmp[k] = v
+                col_sum += v
+            if col_sum < 1e-300:
+                col_sum = 1e-300
+            inv_s = 1.0 / col_sum
+            for k in range(K):
+                v = tmp[k] * inv_s
+                R[k, i] = v
+                new_sum[k] += v
+                new_b[k, b] += v
+        for k in range(K):
+            sk = new_sum[k]
+            for b in range(B):
+                E[k, b] += sk * Pr_b[b]
+                O[k, b] += new_b[k, b]
+
+
+def _get_harmony_blocks():
+    if "harmony_blocks" not in _NUMBA_CACHE:
+        njit = _get_njit()
+        _NUMBA_CACHE["harmony_blocks"] = (
+            njit(cache=True)(_harmony_blocks_impl) if njit is not None else None
+        )
+    return _NUMBA_CACHE["harmony_blocks"]
+
+
 def harmonize(Z, batches, *, theta: float = 2.0, sigma: float = 0.1, lamb: float = 1.0,
               n_clusters: int = 0, max_iter: int = 20, max_iter_kmeans: int = 20,
               epsilon_cluster: float = 1e-5, epsilon_harmony: float = 1e-4,
@@ -303,19 +432,19 @@ def harmonize(Z, batches, *, theta: float = 2.0, sigma: float = 0.1, lamb: float
     Z = np.asarray(Z, dtype=float)
     b = np.asarray(batches)
     _, bidx = np.unique(b, return_inverse=True)
+    bidx = np.ascontiguousarray(bidx, dtype=np.int64)
     B = int(bidx.max()) + 1 if bidx.size else 1
     n, d = Z.shape
     if B < 2 or n < 4:
         return Z.copy()
     K = int(n_clusters) if n_clusters and n_clusters > 0 else int(min(round(n / 30.0), 100))
     K = max(2, min(K, n - 1))
-    Phi = np.zeros((B, n))
-    Phi[bidx, np.arange(n)] = 1.0
-    Pr_b = Phi.sum(1) / n
-    theta_v = np.full(B, float(theta))
-    Phi_moe = np.vstack([np.ones((1, n)), Phi])
-    lamb_mat = np.diag(np.r_[0.0, np.full(B, float(lamb))])
-    Z_orig = Z.T.copy()                                      # d × n
+    Pr_b = np.bincount(bidx, minlength=B).astype(np.float64) / n
+    theta_v = np.full(B, float(theta), dtype=np.float64)
+    lamb_f = float(lamb)
+    batch_idx = [np.flatnonzero(bidx == bi) for bi in range(B)]
+    Z_orig = np.ascontiguousarray(Z.T, dtype=np.float64)     # d × n
+    Z_by_batch = [np.ascontiguousarray(Z_orig[:, idx]) for idx in batch_idx]
     Z_corr = Z_orig.copy()
 
     def _cos(M):
@@ -326,7 +455,7 @@ def harmonize(Z, batches, *, theta: float = 2.0, sigma: float = 0.1, lamb: float
     rng = np.random.default_rng(random_state)
     km = KMeans(n_clusters=K, n_init=10, max_iter=25, random_state=random_state)
     Y = _cos(km.fit(Z_cos.T).cluster_centers_.T)             # d × K
-    sig = np.full(K, float(sigma))
+    sig = np.full(K, float(sigma), dtype=np.float64)
 
     def _dist(Yc, Zc):
         return 2.0 * (1.0 - Yc.T @ Zc)                       # K × n
@@ -334,14 +463,24 @@ def harmonize(Z, batches, *, theta: float = 2.0, sigma: float = 0.1, lamb: float
     dist = _dist(Y, Z_cos)
     R = np.exp(-dist / sig[:, None])
     R /= R.sum(0, keepdims=True)
-    E = np.outer(R.sum(1), Pr_b)
-    O = R @ Phi.T
+    R = np.ascontiguousarray(R, dtype=np.float64)
+    E = np.ascontiguousarray(np.outer(R.sum(1), Pr_b), dtype=np.float64)
+    O = np.zeros((K, B), dtype=np.float64)
+    for bi, idx in enumerate(batch_idx):
+        O[:, bi] = R[:, idx].sum(axis=1)
 
     def _objective(R, dist, E, O):
         kme = float(np.sum(R * dist))
         ent = float(np.sum(sig[:, None] * R * np.log(np.clip(R, 1e-300, None))))
-        cross = float(np.sum((R * sig[:, None]) * ((theta_v[None, :] * np.log((O + 1) / (E + 1))) @ Phi)))
+        cross = float(np.sum(sig[:, None] * O * theta_v[None, :] * np.log((O + 1.0) / (E + 1.0))))
         return kme + ent + cross
+
+    nb = max(1, int(np.ceil(1.0 / max(block_size, 1e-3))))
+    q, rem = divmod(n, nb)
+    blk_sizes = np.array([q + 1 if i < rem else q for i in range(nb)], dtype=np.int64)
+    blk_ends = np.cumsum(blk_sizes)
+    blk_starts = blk_ends - blk_sizes
+    blocks_nb = _get_harmony_blocks()
 
     obj_h = [_objective(R, dist, E, O)]
     for _it in range(int(max_iter)):
@@ -352,33 +491,57 @@ def harmonize(Z, batches, *, theta: float = 2.0, sigma: float = 0.1, lamb: float
             dist = _dist(Y, Z_cos)
             scale = -dist / sig[:, None]
             scale -= scale.max(0, keepdims=True)
-            scale = np.exp(scale)
-            order = rng.permutation(n)
-            nb = max(1, int(np.ceil(1.0 / max(block_size, 1e-3))))
-            for blk in np.array_split(order, nb):
-                if blk.size == 0:
-                    continue
-                E -= np.outer(R[:, blk].sum(1), Pr_b)
-                O -= R[:, blk] @ Phi[:, blk].T
-                pen = np.power((E + 1) / (O + 1), theta_v[None, :]) @ Phi[:, blk]
-                Rb = scale[:, blk] * pen
-                Rb /= np.clip(Rb.sum(0, keepdims=True), 1e-300, None)
-                R[:, blk] = Rb
-                E += np.outer(Rb.sum(1), Pr_b)
-                O += Rb @ Phi[:, blk].T
+            scale = np.ascontiguousarray(np.exp(scale), dtype=np.float64)
+            order = np.ascontiguousarray(rng.permutation(n), dtype=np.int64)
+            if blocks_nb is not None:
+                blocks_nb(R, scale, bidx, order, blk_starts, blk_ends, E, O, Pr_b, theta_v)
+            else:
+                for s, e in zip(blk_starts, blk_ends):
+                    if s >= e:
+                        continue
+                    blk = order[s:e]
+                    b_blk = bidx[blk]
+                    R_blk = R[:, blk]
+                    E -= np.outer(R_blk.sum(1), Pr_b)
+                    for bi in range(B):
+                        m = b_blk == bi
+                        if m.any():
+                            O[:, bi] -= R_blk[:, m].sum(axis=1)
+                    pen_t = np.power((E + 1.0) / (O + 1.0), theta_v[None, :])
+                    Rb = scale[:, blk] * pen_t[:, b_blk]
+                    Rb /= np.clip(Rb.sum(0, keepdims=True), 1e-300, None)
+                    R[:, blk] = Rb
+                    E += np.outer(Rb.sum(1), Pr_b)
+                    for bi in range(B):
+                        m = b_blk == bi
+                        if m.any():
+                            O[:, bi] += Rb[:, m].sum(axis=1)
             obj_k.append(_objective(R, dist, E, O))
             if len(obj_k) > 3:
                 a, bb = obj_k[-4], obj_k[-1]
                 if abs(a - bb) / max(abs(a), 1e-12) < epsilon_cluster:
                     break
-        # --- mixture-of-experts ridge correction
-        Z_corr = Z_orig.copy()
+        # --- mixture-of-experts ridge correction via grouped per-batch BLAS GEMMs
+        RZ = np.empty((B, K, d), dtype=np.float64)
+        R_by_batch = [R[:, idx] for idx in batch_idx]
+        for bi in range(B):
+            RZ[bi] = R_by_batch[bi] @ Z_by_batch[bi].T       # K × d
+        W_batch = np.empty((B, K, d), dtype=np.float64)
+        x_mat = np.zeros((B + 1, B + 1), dtype=np.float64)
+        rhs = np.empty((B + 1, d), dtype=np.float64)
         for k in range(K):
-            Phi_Rk = Phi_moe * R[k][None, :]
-            x = Phi_Rk @ Phi_moe.T + lamb_mat
-            W = np.linalg.solve(x, Phi_Rk @ Z_orig.T)        # (B+1) × d
-            W[0, :] = 0.0                                    # keep the intercept (biology)
-            Z_corr -= W.T @ Phi_Rk
+            ok = O[k]
+            x_mat.fill(0.0)
+            x_mat[0, 0] = float(ok.sum())
+            x_mat[0, 1:] = ok
+            x_mat[1:, 0] = ok
+            x_mat[np.arange(1, B + 1), np.arange(1, B + 1)] = ok + lamb_f
+            rhs[1:, :] = RZ[:, k, :]
+            rhs[0, :] = rhs[1:, :].sum(axis=0)
+            W = np.linalg.solve(x_mat, rhs)                  # (B+1) × d
+            W_batch[:, k, :] = W[1:, :]                      # W[0, :] dropped (keep intercept)
+        for bi, idx in enumerate(batch_idx):
+            Z_corr[:, idx] = Z_by_batch[bi] - W_batch[bi].T @ R_by_batch[bi]
         Z_cos = _cos(Z_corr)
         dist = _dist(Y, Z_cos)
         obj_h.append(_objective(R, dist, E, O))
@@ -540,28 +703,112 @@ def continuity(sections, lab, *, min_val_threshold: int = 10, min_nonzero_sectio
     return out
 
 
-def differential_lipids(L01, lab, *, min_fc: float = 0.2, pthr: float = 0.05):
+def _rank_columns_impl(Y):
+    """Rank every column of ``Y`` (float64) with average ties; returns ``(ranks, tie_terms, has_nan)``."""
+    N, F = Y.shape
+    ranks = np.empty((N, F), dtype=np.float64)
+    tie_terms = np.zeros(F, dtype=np.float64)
+    has_nan = np.zeros(F, dtype=np.bool_)
+    col = np.empty(N, dtype=np.float64)
+    for j in range(F):
+        nan_found = False
+        for i in range(N):
+            v = Y[i, j]
+            if math.isnan(v):
+                nan_found = True
+                break
+            col[i] = v
+        if nan_found:
+            has_nan[j] = True
+            for i in range(N):
+                ranks[i, j] = np.nan
+            continue
+        order = np.argsort(col)
+        tie_term = 0.0
+        i = 0
+        while i < N:
+            v0 = col[order[i]]
+            k = i + 1
+            while k < N and col[order[k]] == v0:
+                k += 1
+            t = k - i
+            avg_rank = 0.5 * (i + k + 1)
+            if t > 1:
+                tf = float(t)
+                tie_term += tf * (tf * tf - 1.0)
+            for m in range(i, k):
+                ranks[order[m], j] = avg_rank
+            i = k
+        tie_terms[j] = tie_term
+    return ranks, tie_terms, has_nan
+
+
+def _precompute_node_ranks(L_node: np.ndarray):
+    """Rank every lipid column of a node ONCE in float64 for reuse across split candidates."""
+    Y = np.ascontiguousarray(L_node, dtype=np.float64)
+    if "rank_columns" not in _NUMBA_CACHE:
+        njit = _get_njit()
+        _NUMBA_CACHE["rank_columns"] = (
+            njit(cache=True)(_rank_columns_impl) if njit is not None else None
+        )
+    fn = _NUMBA_CACHE["rank_columns"]
+    if fn is not None:
+        return fn(Y)
+    from scipy.stats import rankdata
+
+    N, F = Y.shape
+    ranks = np.empty((N, F), dtype=np.float64)
+    tie_terms = np.zeros(F, dtype=np.float64)
+    has_nan = np.isnan(Y).any(axis=0)
+    for j in range(F):
+        if has_nan[j]:
+            ranks[:, j] = np.nan
+            continue
+        col = Y[:, j]
+        ranks[:, j] = rankdata(col, method="average")
+        _, cnts = np.unique(col, return_counts=True)
+        ties = cnts[cnts > 1].astype(np.float64)
+        if ties.size:
+            tie_terms[j] = float(np.sum(ties * (ties * ties - 1.0)))
+    return ranks, tie_terms, has_nan
+
+
+def differential_lipids(L01, lab, *, min_fc: float = 0.2, pthr: float = 0.05,
+                        precomputed_ranks=None):
     """Lipids that differ between the two children of a split: two-sided Mann–Whitney U per
     lipid, Benjamini–Hochberg across lipids, ``|log2(mean_1 / mean_0)| > min_fc`` and
     ``q < pthr``. Returns ``(count, promoted lipid indices, signed standardized effect with
     positive = higher in child 0)``."""
-    from scipy.stats import mannwhitneyu
-
     L01 = np.asarray(L01, dtype=float)
     lab = np.asarray(lab, dtype=int)
-    a, b = L01[lab == 0], L01[lab == 1]
+    mask0 = lab == 0
+    mask1 = lab == 1
+    a, b = L01[mask0], L01[mask1]
     F = L01.shape[1]
     if a.shape[0] < 2 or b.shape[0] < 2:
         return 0, np.zeros(0, dtype=int), np.zeros(F)
     ma, mb = a.mean(0), b.mean(0)
     with np.errstate(divide="ignore", invalid="ignore"):
         lfc = np.where((ma > 0) & (mb > 0), np.abs(np.log2(mb / ma)), np.nan)
-        _, p = mannwhitneyu(a, b, alternative="two-sided", axis=0)
+    from .spatial import _bh_fdr, _mwu_from_rank_sums, _auc_mwu
+    if precomputed_ranks is not None:
+        ranks, tie_terms, has_nan = precomputed_ranks
+        na, nb = a.shape[0], b.shape[0]
+        rank_sum_b = ranks[mask1].sum(axis=0)
+        _, p = _mwu_from_rank_sums(
+            rank_sum_b, tie_terms, has_nan, na, nb,
+            XA=a if min(na, nb) <= 8 else None,
+            XB=b if min(na, nb) <= 8 else None,
+        )
+        # Preserve NaN p-value semantics for all-NaN / NaN-containing columns
+        p = np.where(has_nan, np.nan, p)
+    else:
+        _, p = _auc_mwu(a, b)
+        p = np.where(np.isnan(a).any(axis=0) | np.isnan(b).any(axis=0), np.nan, p)
     p = np.asarray(p, dtype=float)
     q = np.full(F, np.nan)
     fin = np.isfinite(p)
     if fin.any():
-        from .spatial import _bh_fdr
         q[fin] = _bh_fdr(p[fin])
     promoted = np.flatnonzero((lfc > min_fc) & (q < pthr))
     sd = np.sqrt((a.var(0) + b.var(0)) / 2.0)
@@ -782,6 +1029,8 @@ def learn_tree(X_approx, L01, G_std, sections, *, rows=None, cols=None, edges=No
         ranked_idx = orig[order]
         combos = generate_combinations(top.shape[1], limit=int(cfg["combinations"]))
         Gn = G_std[rws] / float(cfg["penalty2"])
+        L_node = L01[rws]
+        node_ranks = None                                    # lazily ranked once per node
         accepted = None
         reason = ""
         K = int(min(int(cfg["K"]), max(5, rws.size // 2)))
@@ -819,17 +1068,22 @@ def learn_tree(X_approx, L01, G_std, sections, *, rows=None, cols=None, edges=No
                 ok_cont = all(e and (npk < int(cfg["peak_count_threshold"])
                                      or ratio > float(cfg["peak_ratio_threshold"]))
                               for e, npk, ratio in (c0, c1))
-            n_diff, promoted, eff = differential_lipids(L01[rws], lab, min_fc=float(cfg["min_fc"]),
-                                                        pthr=float(cfg["pthr"]))
+            if not ok_cont:
+                reason = ("not spatially coherent (kappa %.2f)" % kappa if use_coherence
+                          else "not continuous across sections")
+                continue
+            if node_ranks is None:
+                node_ranks = _precompute_node_ranks(L_node)
+            n_diff, promoted, eff = differential_lipids(L_node, lab, min_fc=float(cfg["min_fc"]),
+                                                        pthr=float(cfg["pthr"]),
+                                                        precomputed_ranks=node_ranks)
             counts = np.bincount(lab, minlength=2)
             ok_size = (counts[1] > int(cfg["min_voxels"])) or (counts[0] > int(cfg["min_voxels"]))
             ok_diff = n_diff > int(cfg["min_diff_lipids"])
-            if ok_size and ok_diff and ok_cont:
+            if ok_size and ok_diff:
                 accepted = (comb, S, mu, sd, emb, lab, bs_ratio, n_diff, promoted, eff)
                 break
-            reason = (("not spatially coherent (kappa %.2f)" % kappa if use_coherence
-                       else "not continuous across sections") if not ok_cont else
-                      f"only {n_diff} differential lipids" if not ok_diff else "both halves too small")
+            reason = f"only {n_diff} differential lipids" if not ok_diff else "both halves too small"
         if accepted is None:
             nd.status = ST_NO_CUT
             nd.detail = reason

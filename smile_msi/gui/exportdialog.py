@@ -57,6 +57,110 @@ PREVIEW_SCOPES = ("ion", "overlay", "gallery", "component", "specfig", "seg")
 PREVIEW_DPI = 100
 PREVIEW_WIDTH = 560
 
+# Process-pool state for parallel gallery exports (populated once per worker via initializer
+# so large read-only arrays like the mean spectrum and tissue mask aren't re-pickled per panel).
+_GALLERY_WORKER_CTX: dict = {}
+
+
+def _gallery_worker_init(style_spec, shared_mean_spectrum, shared_subject_mask):
+    """Initialise a gallery worker process once with shared read-only arrays and style preset."""
+    _GALLERY_WORKER_CTX["style_spec"] = style_spec
+    _GALLERY_WORKER_CTX["mean_spectrum"] = shared_mean_spectrum
+    _GALLERY_WORKER_CTX["subject_mask"] = shared_subject_mask
+
+
+def _gallery_render_one(task):
+    """Render and save one gallery ion panel inside a worker process."""
+    out_path, kw, dpi, use_shared_mean, use_shared_mask = task
+    ctx = _GALLERY_WORKER_CTX
+    render_kw = dict(kw)
+    if use_shared_mean and "mean_spectrum" in ctx:
+        render_kw["mean_spectrum"] = ctx["mean_spectrum"]
+    if use_shared_mask and "subject_mask" in ctx:
+        render_kw["subject_mask"] = ctx["subject_mask"]
+    with export.active_style(ctx.get("style_spec")):
+        fig = export.render_ion_panel(**render_kw)
+        try:
+            export.save_figure(fig, out_path, dpi=dpi)
+        finally:
+            fig.clear()
+    return out_path
+
+
+def _render_gallery_items(items, *, dpi, style_spec=None, shared_mean_spectrum=None,
+                          shared_subject_mask=None, progress=None, max_workers=None):
+    """Render and write a batch of gallery ion panels.
+
+    Uses a :class:`concurrent.futures.ProcessPoolExecutor` for galleries with >2 panels so
+    CPU-bound Matplotlib rendering scales across cores, while keeping tiny galleries (<=2)
+    serial to avoid process-spawn overhead and falling back cleanly to serial if process
+    spawning is unavailable. Preserves ``style_spec`` and vector (PDF/SVG) formats.
+    """
+    total = len(items)
+    if total == 0:
+        return 0
+
+    def _render_serial():
+        written = 0
+        with export.active_style(style_spec):
+            for out_path, kw, use_shared_mean, use_shared_mask in items:
+                render_kw = dict(kw)
+                if use_shared_mean:
+                    render_kw["mean_spectrum"] = shared_mean_spectrum
+                if use_shared_mask:
+                    render_kw["subject_mask"] = shared_subject_mask
+                fig = export.render_ion_panel(**render_kw)
+                try:
+                    export.save_figure(fig, out_path, dpi=dpi)
+                finally:
+                    fig.clear()
+                written += 1
+                if progress is not None:
+                    progress(written, total)
+        return written
+
+    workers = (int(max_workers) if max_workers is not None
+               else min(max(1, (os.cpu_count() or 2) - 1), 6, total))
+    if total <= 2 or workers <= 1:
+        return _render_serial()
+
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    spec_arg = style_spec.to_dict() if hasattr(style_spec, "to_dict") else style_spec
+    tasks = [(out_path, kw, dpi, use_mean, use_mask)
+             for (out_path, kw, use_mean, use_mask) in items]
+    try:
+        pool = ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_gallery_worker_init,
+            initargs=(spec_arg, shared_mean_spectrum, shared_subject_mask),
+        )
+    except (OSError, PermissionError, NotImplementedError, RuntimeError):
+        return _render_serial()
+
+    written = 0
+    cancelled = False
+    futures = []
+    try:
+        futures = [pool.submit(_gallery_render_one, t) for t in tasks]
+        for fut in as_completed(futures):
+            fut.result()
+            written += 1
+            if progress is not None:
+                progress(written, total)
+    except BaseException as exc:
+        cancelled = True
+        for fut in futures:
+            fut.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        if written == 0 and isinstance(exc, (OSError, PermissionError, NotImplementedError,
+                                             EOFError, BrokenPipeError)):
+            return _render_serial()
+        raise
+    finally:
+        if not cancelled:
+            pool.shutdown(wait=True)
+    return written
+
 
 class ExportDialog(QtWidgets.QDialog):
     """The export hub. Collects options and calls ``win.run_export(scope, opts)``."""
@@ -1526,7 +1630,11 @@ class ExportMixin:
         d = filedialogs.get_existing_directory(self, "Choose a folder for the gallery")
         if not d:
             return False
-        n, total = 0, len(peaks) * len(targets)
+        # Snapshot Qt/dataset-derived panel kwargs on the GUI thread so rendering + encoding run
+        # completely off-thread (and in parallel across a process pool for >2 panels).
+        shared_mean = self._mean_spec_xy()
+        shared_mask = self._subject_mask()
+        items = []
         for rg in targets:
             sub = d if rg is None else os.path.join(d, self._safe_name(rg["name"]))
             if rg is not None:
@@ -1534,17 +1642,38 @@ class ExportMixin:
             crop_kw = self._crop_kwargs(rg, opts.get("crop_outline", True))
             for p in peaks:
                 mz = p["mz"]
-                fig = self._gallery_figure(p, rg, crop_kw, opts)
+                kw = {**self._panel_kwargs(p, opts), **crop_kw}
+                if rg is not None:
+                    kw["title"] = f"{rg['name']} · m/z {mz:.4f}  {self._clean_label(mz)}".strip()
+                use_shared_mean = (kw.get("mean_spectrum") is shared_mean and shared_mean is not None)
+                if use_shared_mean:
+                    kw.pop("mean_spectrum", None)
+                use_shared_mask = (kw.get("subject_mask") is shared_mask and shared_mask is not None)
+                if use_shared_mask:
+                    kw.pop("subject_mask", None)
                 # label_override first so a renamed feature / lipid-class composite (whose
                 # representative m/z has no DB hit) names its file by its class, not "feature".
                 label = p.get("label_override") or self._clean_label(mz) or "feature"
                 name = f"ion_{mz:.4f}_{self._safe_name(label)}"
-                export.save_figure(fig, os.path.join(sub, name + "." + opts["fmt"]), dpi=opts["dpi"])
-                n += 1
-                self.statusBar().showMessage(f"Gallery… {n}/{total}")
-                QtWidgets.QApplication.processEvents()
+                out_path = os.path.join(sub, name + "." + opts["fmt"])
+                items.append((out_path, kw, use_shared_mean, use_shared_mask))
+
+        dpi = opts["dpi"]
+        style_spec = opts.get("style_spec")
+        total = len(items)
         self._export_pending.append(d)
-        self.statusBar().showMessage(f"Wrote {n} images to {d}")
+
+        def job(progress=None):
+            return _render_gallery_items(
+                items, dpi=dpi, style_spec=style_spec,
+                shared_mean_spectrum=shared_mean, shared_subject_mask=shared_mask,
+                progress=progress)
+
+        def done(n_written):
+            self.statusBar().showMessage(f"Wrote {n_written} images to {d}")
+
+        self._run(job, want_progress=True, on_done=done,
+                  busy=f"Exporting gallery ({total} image{'s' if total != 1 else ''})…")
         return True
 
     def _gallery_figure(self, p, rg, crop_kw, opts):

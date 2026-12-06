@@ -26,7 +26,18 @@ from dataclasses import dataclass
 import numpy as np
 
 from .constants import DEFAULT_TOL_PPM
-from .cubestore import CubeStore
+from .cubestore import CubeStore, _cube_bin_range
+
+try:
+    from numba import njit as _njit
+    _HAS_NUMBA = True
+except ImportError:  # pragma: no cover - optional acceleration
+    _HAS_NUMBA = False
+
+    def _njit(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
+        return lambda fn: fn
 
 # --------------------------------------------------------------------------- #
 # Spectrum stores — abstract the on-disk vs in-memory difference
@@ -113,10 +124,16 @@ class MemoryStore(SpectrumStore):
         self._shared = self._detect_shared()
 
     def _detect_shared(self):
+        if not self._mzs:
+            return None
         first = self._mzs[0]
         n = len(first)
         for m in self._mzs[1:]:
-            if len(m) != n or m[0] != first[0] or m[-1] != first[-1]:
+            if m is first:
+                continue
+            if len(m) != n:
+                return None
+            if n > 0 and (m[0] != first[0] or m[-1] != first[-1] or not np.array_equal(m, first)):
                 return None
         return first
 
@@ -289,6 +306,7 @@ class ImzMLStore(SpectrumStore):
     """
 
     supports_parallel = True
+    has_fast_mz_bounds = True
 
     def __init__(self, path: str, max_pixels: int | None = None, stride: int = 1):
         from pyimzml.ImzMLParser import ImzMLParser
@@ -437,6 +455,62 @@ class ImzMLStore(SpectrumStore):
                 session.amend_parse_cache(self.path, mz_bounds=np.asarray([lo, hi], dtype=np.float64))
             except Exception:  # noqa: BLE001 — caching must never break a load
                 pass
+
+    def mz_bounds(self):
+        """Fast (min, max) m/z for imzML: reads only the first and last m/z value of each
+        spectrum directly from the ``.ibd`` (~30x faster than decoding full spectra).
+        Falls back to reading a spectrum's full m/z array if an endpoint is non-finite or
+        unsorted, or to the base implementation if the portable reader is unavailable."""
+        if self._mz_bounds_cache is not None:
+            return self._mz_bounds_cache
+        ax = self.shared_axis()
+        if ax is not None:
+            a = np.asarray(ax, dtype=np.float64)
+            a = a[np.isfinite(a)]
+            if a.size:
+                lo, hi = float(a.min()), float(a.max())
+                self._mz_bounds_cache = (lo, hi)
+                return lo, hi
+        pr = getattr(self, "_portable", None)
+        ibd = getattr(self, "_ibd_path", None)
+        if pr is None or ibd is None:
+            return super().mz_bounds()
+        try:
+            dtype = np.dtype(pr.mzPrecision)
+        except TypeError:
+            return super().mz_bounds()
+        item = dtype.itemsize
+        offs = pr.mzOffsets
+        lens = pr.mzLengths
+        lo, hi = np.inf, -np.inf
+        with open(ibd, "rb") as f:
+            for idx in self._sel:
+                L = int(lens[idx])
+                if L <= 0:
+                    continue
+                off = int(offs[idx])
+                f.seek(off)
+                first = float(np.frombuffer(f.read(item), dtype=dtype, count=1)[0])
+                if L == 1:
+                    last = first
+                else:
+                    f.seek(off + (L - 1) * item)
+                    last = float(np.frombuffer(f.read(item), dtype=dtype, count=1)[0])
+                if math.isfinite(first) and math.isfinite(last) and first <= last:
+                    if first < lo:
+                        lo = first
+                    if last > hi:
+                        hi = last
+                else:
+                    # Corrupt endpoint or unsorted spectrum — scan this spectrum's full m/z
+                    f.seek(off)
+                    arr = np.frombuffer(f.read(L * item), dtype=dtype, count=L).astype(np.float64)
+                    arr = arr[np.isfinite(arr)]
+                    if arr.size:
+                        lo = min(lo, float(arr.min()))
+                        hi = max(hi, float(arr.max()))
+        self.remember_mz_bounds(lo, hi)
+        return lo, hi
 
     def get(self, i):
         if self._p is not None:
@@ -590,6 +664,7 @@ class MSIDataset:
         self._cache_uid = next(MSIDataset._uid_counter)   # unique id for derived-result caches
         self._cache_gen = 0         # bumped on in-place mutation (preprocessing/orientation/release)
         self._ion_embedding: dict = {}  # learned ion embeddings, keyed by caller (ionembed.py)
+        self._pp_dense = None       # cached preprocessed dense matrix (when to_ram + transforms)
 
     # ----- preprocessing hook --------------------------------------------- #
     @contextlib.contextmanager
@@ -734,6 +809,7 @@ class MSIDataset:
         self._cube = None
         self._cube_mean_cache = {}
         self._max = None
+        self._pp_dense = None
 
     def cache_token(self):
         """A hashable identity that changes whenever this dataset's derived numbers
@@ -749,11 +825,38 @@ class MSIDataset:
     # ----- in-RAM acceleration -------------------------------------------- #
     def _dense(self):
         """The dense ``pixels × m/z`` matrix when this dataset has been loaded into RAM
-        (:meth:`to_ram`) *and* no preprocessing transforms are active — the precondition
-        for the vectorized whole-dataset passes. Returns ``None`` otherwise (callers then
-        take the streaming path, which applies transforms per spectrum)."""
+        (:meth:`to_ram`). When preprocessing transforms are active and preserve the shared
+        m/z axis (the standard continuous-mode case), the preprocessed matrix is computed
+        once and cached in ``self._pp_dense`` (invalidated by :meth:`set_preprocessing` /
+        :meth:`release`) so every ion image request doesn't reprocess every pixel."""
         M = getattr(self.store, "matrix", None)
-        return None if (M is None or self.transforms) else M
+        if M is None:
+            return None
+        if not self.transforms:
+            return M
+        cached = getattr(self, "_pp_dense", None)
+        if cached is False:
+            return None
+        if cached is not None:
+            return cached
+        axis = self.store.shared_axis()
+        if axis is None or M.shape[0] == 0 or M.nbytes > _ram_budget():
+            return None
+        # Probe pixel 0 to verify the active transforms preserve the shared axis
+        mz0, inten0 = self._read(0)
+        if len(mz0) != len(axis) or len(inten0) != M.shape[1] or not np.array_equal(mz0, axis):
+            self._pp_dense = False
+            return None
+        pp_mat = np.empty_like(M, dtype=np.float32)
+        pp_mat[0] = np.asarray(inten0, dtype=np.float32)
+        n = M.shape[0]
+        if n > 1:
+            with self._pass("preprocess in-RAM matrix", n=n):
+                for i, _mz, inten in self._read_many(range(1, n), parallel=False,
+                                                     apply_transforms=True):
+                    pp_mat[i] = np.asarray(inten, dtype=np.float32)
+        self._pp_dense = pp_mat
+        return pp_mat
 
     def to_ram(self, max_bytes: float | None = None, progress=None,
                parallel=None) -> bool:
@@ -839,6 +942,7 @@ class MSIDataset:
         self._cube = None
         self._cube_mean_cache = {}
         self._max = None
+        self._pp_dense = None
 
     # ----- construction ---------------------------------------------------- #
     @classmethod
@@ -901,21 +1005,31 @@ class MSIDataset:
             return cached
         store = self.store
         if getattr(store, "_mz_bounds_cache", None) is None and store.shared_axis() is None:
-            with self._pass("m/z bounds"):
-                if getattr(store, "supports_parallel", False) and self.n_pixels >= 1024:
-                    lo, hi = np.inf, -np.inf
-                    for _, mz, _ in self._read_many(range(self.n_pixels),
-                                                    apply_transforms=False):
-                        mz = np.asarray(mz, dtype=np.float64)
-                        mz = mz[np.isfinite(mz)]
-                        if mz.size:
-                            lo = min(lo, float(mz.min()))
-                            hi = max(hi, float(mz.max()))
-                    remember = getattr(store, "remember_mz_bounds", None)
-                    if remember is not None:
-                        remember(lo, hi)
-                else:
-                    store.mz_bounds()                  # serial fallback, memoised by the store
+            if getattr(store, "has_fast_mz_bounds", False):
+                with self._pass("m/z bounds (endpoints)"):
+                    store.mz_bounds()
+            else:
+                with self._pass("m/z bounds"):
+                    if getattr(store, "supports_parallel", False) and self.n_pixels >= 1024:
+                        lo, hi = np.inf, -np.inf
+                        for _, mz, _ in self._read_many(range(self.n_pixels),
+                                                        apply_transforms=False):
+                            mz = np.asarray(mz, dtype=np.float64)
+                            if (mz.size and math.isfinite(float(mz[0]))
+                                    and math.isfinite(float(mz[-1]))
+                                    and float(mz[0]) <= float(mz[-1])):
+                                lo = min(lo, float(mz[0]))
+                                hi = max(hi, float(mz[-1]))
+                            else:
+                                mz = mz[np.isfinite(mz)]
+                                if mz.size:
+                                    lo = min(lo, float(mz.min()))
+                                    hi = max(hi, float(mz.max()))
+                        remember = getattr(store, "remember_mz_bounds", None)
+                        if remember is not None:
+                            remember(lo, hi)
+                    else:
+                        store.mz_bounds()                  # serial fallback, memoised by the store
         self._mz_range = tuple(store.mz_bounds())
         return self._mz_range
 
@@ -1137,8 +1251,18 @@ class MSIDataset:
         step = bin_ppm * 1e-6
         if not np.isfinite(step) or step <= 0:   # bin_ppm<=0 → log1p(step)=0 → inf bins (int(inf) crash)
             step = 15e-6                          # fall back to a sane default ppm
-        nb = min(int(np.log(hi / lo) / np.log1p(step)) + 1, max_bins)
-        return lo * (1 + step) ** np.arange(max(nb, 1))
+        max_bins = max(int(max_bins), 1)
+        nb_raw = int(np.log(hi / lo) / np.log1p(step)) + 1
+        if nb_raw > max_bins:
+            # Widen the bin step so max_bins spans the full [lo, hi] range instead of
+            # truncating the high-mass tail (e.g. stopping at ~1477.8 m/z on 200–2000).
+            if max_bins == 1:
+                return np.array([lo], dtype=np.float64)
+            step = float(np.expm1(np.log(hi / lo) / (max_bins - 1)))
+            nb = max_bins
+        else:
+            nb = max(nb_raw, 1)
+        return lo * (1 + step) ** np.arange(nb)
 
     def mean_spectrum(self, mask=None):
         """Mean intensity per m/z over all pixels (streaming, cached).
@@ -1223,9 +1347,18 @@ class MSIDataset:
         if n <= 0:
             return axis, np.zeros(cube.shape[1])
         if store is not None:
-            # mask=None is served from the stored cube.T@ones (no data chunk read);
-            # a masked region streams bin-chunks. Both equal the in-RAM CSR.T@vec.
-            s = store.colsum(bmask)
+            # mask=None is served from the stored cube.T@ones (no data chunk read).
+            # When the region mask is small relative to the slide and the cube is large
+            # on disk, reading only those rows from the raw store avoids decompressing the
+            # entire Zarr cube; otherwise stream bin-chunks through store.colsum(bmask).
+            n_sel = int(n)
+            if (bmask is not None and not self.transforms
+                    and store.min_intensity is not None
+                    and n_sel <= max(64, int(0.05 * self.n_pixels))
+                    and store.nnz > n_sel * 4096):
+                s = self._small_mask_cube_colsum(store, np.flatnonzero(bmask))
+            else:
+                s = store.colsum(bmask)
         else:
             s = np.asarray(cube.T @ w).ravel()  # sum over selected rows (CSR.T @ vec is fast)
         result = (axis, s / n)
@@ -1235,6 +1368,35 @@ class MSIDataset:
                 cache.pop(next(iter(cache)))
             cache[ckey] = result
         return result
+
+    def _small_mask_cube_colsum(self, store: CubeStore, idxs: np.ndarray) -> np.ndarray:
+        """Compute ``cube.T @ bmask`` by reading only the selected rows from ``self.store``
+        and binning them with the cube's exact edges/min_intensity (within-pixel collisions
+        summed in float64 then cast to float32, then summed across rows in float64 —
+        matching the CSC cube bit-for-bit without decompressing every Zarr chunk)."""
+        edges = store.edges
+        nbins = store.nbins
+        min_int = float(store.min_intensity or 0.0)
+        shared = self.store.shared_axis()
+        bi0 = valid0 = None
+        if shared is not None:
+            bi0 = np.searchsorted(edges, shared, side="right") - 1
+            valid0 = (bi0 >= 0) & (bi0 < nbins)
+        acc = np.zeros(nbins, dtype=np.float64)
+        for _i, mz, inten in self._read_many(idxs, apply_transforms=False):
+            cols, vals = self._bin_pixel(mz, inten, edges, nbins, min_int, bi0, valid0)
+            if not cols.size:
+                continue
+            if cols.size == 1:
+                acc[int(cols[0])] += float(np.float32(vals[0]))
+            else:
+                ucols, inv = np.unique(cols, return_inverse=True)
+                if ucols.size == cols.size:
+                    acc[cols] += vals.astype(np.float32)
+                else:
+                    sums = np.bincount(inv, weights=vals).astype(np.float32)
+                    acc[ucols] += sums
+        return acc
 
     def cube_max_spectrum(self, mask=None):
         """Fast skyline (per-m/z maximum) from the prebuilt m/z cube — a sparse
@@ -1394,19 +1556,35 @@ class MSIDataset:
             self._feat = _Features(peaks=peaks, matrix=mat, tol_ppm=tol_ppm, reduce=reduce)
             return mat
         done = 0
+        red_mode = 0 if reduce == "sum" else (1 if reduce == "max" else 2)
+        use_nb_search = (_HAS_NUMBA and a0 is None and p > 0)
+        lo_c = np.ascontiguousarray(lo, dtype=np.float64)
+        hi_c = np.ascontiguousarray(hi, dtype=np.float64)
+        a0_c = np.ascontiguousarray(a0, dtype=np.int64) if a0 is not None else None
+        b0_c = np.ascontiguousarray(b0, dtype=np.int64) if b0 is not None else None
         with self._pass(f"extract {p} feature(s)"):
             for i, mz, inten in self._read_many(range(n)):
-                if a0 is not None:
-                    a, b = a0, b0
+                if use_nb_search:
+                    _search_and_reduce_nb(
+                        np.ascontiguousarray(mz, dtype=np.float64),
+                        np.ascontiguousarray(inten, dtype=np.float64),
+                        lo_c, hi_c, red_mode, mat[i])
+                elif a0_c is not None and _HAS_NUMBA:
+                    _reduce_windows_nb(
+                        np.ascontiguousarray(inten, dtype=np.float64),
+                        a0_c, b0_c, red_mode, mat[i])
                 else:
-                    a = np.searchsorted(mz, lo, side="left")
-                    b = np.searchsorted(mz, hi, side="right")
-                if reduce != "max" and dense:
-                    csum = np.concatenate(([0.0], np.cumsum(inten)))
-                    sums = csum[b] - csum[a]
-                    mat[i] = sums / np.maximum(b - a, 1) if reduce == "mean" else sums
-                else:
-                    _reduce_windows(inten, a, b, reduce, mat[i])
+                    if a0 is not None:
+                        a, b = a0, b0
+                    else:
+                        a = np.searchsorted(mz, lo, side="left")
+                        b = np.searchsorted(mz, hi, side="right")
+                    if reduce != "max" and dense:
+                        csum = np.concatenate(([0.0], np.cumsum(inten)))
+                        sums = csum[b] - csum[a]
+                        mat[i] = sums / np.maximum(b - a, 1) if reduce == "mean" else sums
+                    else:
+                        _reduce_windows(inten, a, b, reduce, mat[i])
                 done += 1
                 if progress and done % 256 == 0:
                     progress(done, n)
@@ -1418,24 +1596,55 @@ class MSIDataset:
     def ensure_features(self, peaks, tol_ppm: float = DEFAULT_TOL_PPM, reduce: str = "sum",
                         progress=None) -> np.ndarray:
         """Build the feature matrix for ``peaks`` only if not already cached with
-        the same peaks/tolerance/reduce. Returns the raw (un-normalized) matrix."""
+        the same peaks/tolerance/reduce. Supports exact hits, subset slicing, and
+        incremental column caching (reusing already-cached columns and extracting
+        only the missing ones). Returns the raw (un-normalized) matrix."""
         peaks = np.asarray(peaks, dtype=float)
         f = self._feat
         if f is not None and f.tol_ppm == tol_ppm and f.reduce == reduce:
-            if len(f.peaks) == len(peaks) and np.allclose(f.peaks, peaks):
+            if len(f.peaks) == len(peaks) and np.array_equal(f.peaks, peaks):
                 return f.matrix                          # exact cache hit
-            # Removal / sub-selection: when every requested peak is already a column of
-            # the cached matrix (same tol/reduce), its extracted intensities are identical
-            # — slice those columns instead of streaming the whole slide again. Turns
-            # dropping a feature from a list (a whole-slide O(n_pixels × n_peaks) re-extract
-            # that froze the GUI thread) into an O(n_pixels × kept) column copy.
-            cols = _subset_columns(f.peaks, peaks)
-            if cols is not None:
-                self._feat = _Features(peaks=f.peaks[cols], matrix=f.matrix[:, cols],
+            have_idx = {}
+            for j, m in enumerate(f.peaks):
+                have_idx.setdefault(float(m), j)
+            present_dst, present_src = [], []
+            missing_dst, missing_mzs = [], []
+            missing_pos: dict[float, int] = {}
+            missing_map = []
+            for idx_dst, m in enumerate(peaks):
+                mf = float(m)
+                src_j = have_idx.get(mf)
+                if src_j is not None:
+                    present_dst.append(idx_dst)
+                    present_src.append(src_j)
+                else:
+                    u = missing_pos.get(mf)
+                    if u is None:
+                        u = len(missing_mzs)
+                        missing_pos[mf] = u
+                        missing_mzs.append(mf)
+                    missing_dst.append(idx_dst)
+                    missing_map.append(u)
+            if not missing_mzs:
+                # Subset / reorder: slice matching columns out of the cached matrix.
+                cols = np.asarray(present_src, dtype=int)
+                self._feat = _Features(peaks=peaks.copy(), matrix=f.matrix[:, cols],
                                        tol_ppm=tol_ppm, reduce=reduce)
                 if progress:
                     progress(self.n_pixels, self.n_pixels)
                 return self._feat.matrix
+            if present_dst:
+                # Incremental extraction: extract ONLY the missing columns and merge with cache.
+                old_mat = f.matrix
+                miss_mat = self.build_features(np.asarray(missing_mzs, dtype=float),
+                                               tol_ppm=tol_ppm, reduce=reduce,
+                                               progress=progress)
+                mat = np.empty((self.n_pixels, len(peaks)), dtype=np.float32)
+                mat[:, present_dst] = old_mat[:, present_src]
+                mat[:, missing_dst] = miss_mat[:, missing_map]
+                self._feat = _Features(peaks=peaks.copy(), matrix=mat,
+                                       tol_ppm=tol_ppm, reduce=reduce)
+                return mat
         self.build_features(peaks, tol_ppm=tol_ppm, reduce=reduce, progress=progress)
         return self._feat.matrix
 
@@ -1774,6 +1983,56 @@ class MSIDataset:
                 spectrum happens here too, so the consumer only hands spectra over."""
                 pa = self._prime_accumulator(nrows, base) if prime else None
                 rows_l, cols_l, vals_l = [], [], []
+                use_fast_nb = (_HAS_NUMBA and min_intensity >= 0.0)
+                if use_fast_nb:
+                    all_sorted = True
+                    fast_rows, fast_cols, fast_vals = [], [], []
+                    for k in range(nrows):
+                        mz_k = buf_mz[k]
+                        in_k = buf_in[k]
+                        if pa is not None:
+                            pa.add(k, mz_k, in_k)
+                        if bi0 is not None:
+                            c_k, v_k, ok = _bin_pixel_shared_nb(
+                                np.ascontiguousarray(in_k, dtype=np.float64),
+                                bi0, valid0, float(min_intensity))
+                        else:
+                            c_k, v_k, ok = _bin_pixel_processed_nb(
+                                np.ascontiguousarray(mz_k, dtype=np.float64),
+                                np.ascontiguousarray(in_k, dtype=np.float64),
+                                edges, int(nbins), float(min_intensity))
+                        if not ok:
+                            all_sorted = False
+                            break
+                        if c_k.size:
+                            fast_rows.append(np.full(c_k.size, base + k, dtype=np.int32))
+                            fast_cols.append(c_k)
+                            fast_vals.append(v_k)
+                    if all_sorted:
+                        if not fast_rows:
+                            return None, 0, [], pa
+                        rows = np.concatenate(fast_rows)
+                        cols = np.concatenate(fast_cols)
+                        vals = np.concatenate(fast_vals)
+                        bid = (np.searchsorted(bucket_edges, cols, side="right") - 1).astype(np.uint8)
+                        order = np.argsort(bid, kind="stable")
+                        rows, cols, vals, bid = rows[order], cols[order], vals[order], bid[order]
+                        counts = np.bincount(cols, minlength=nbins)
+                        bounds = np.searchsorted(bid, np.arange(nbuckets + 1, dtype=np.uint8))
+                        blobs = []
+                        for b in range(nbuckets):
+                            lo, hi = int(bounds[b]), int(bounds[b + 1])
+                            if hi <= lo:
+                                continue
+                            rec = np.empty(hi - lo, dtype=entry_dt)
+                            rec["r"] = rows[lo:hi]
+                            rec["c"] = cols[lo:hi]
+                            rec["v"] = vals[lo:hi]
+                            blobs.append((b, rec.tobytes()))
+                        return counts, int(cols.size), blobs, pa
+                    # Unsorted spectrum encountered: reset prime accumulator and use CSR path
+                    pa = self._prime_accumulator(nrows, base) if prime else None
+
                 for k in range(nrows):
                     if pa is not None:
                         pa.add(k, buf_mz[k], buf_in[k])
@@ -1790,7 +2049,7 @@ class MSIDataset:
                 v = np.concatenate(vals_l)                    # float64 → sums collisions exactly
                 part = sparse.csr_matrix((v, (r, c)), shape=(nrows, nbins)).astype(np.float32)
                 if part.nnz == 0:
-                    return None
+                    return None, 0, [], pa
                 rows = np.repeat(np.arange(nrows, dtype=np.int32) + np.int32(base),
                                  np.diff(part.indptr))
                 cols = part.indices.astype(np.int32)
@@ -1870,21 +2129,33 @@ class MSIDataset:
 
             # --- pass 2: each bucket → canonical CSC block(s), streamed to the store ---
             colsum = np.zeros(nbins, dtype=np.float64)
+            colmax = np.zeros(nbins, dtype=np.float64)
             writer = CubeStore.create_streaming(
                 out_path, axis=axis, edges=edges, indptr=indptr, nnz=nnz,
                 fingerprint=fingerprint, n_pixels=n, bin_ppm=bin_ppm,
                 min_intensity=min_intensity)
 
             def emit(cols, rows, vals, c0, c1):
-                order = np.argsort(cols, kind="stable")   # rows already ascending → canonical
+                # uint16 radix sort when the band spans <= 65536 columns (~25x faster than
+                # int32 mergesort/timsort), with uint32 fallback; stable sort preserves
+                # ascending row order → canonical CSC.
+                span = c1 - c0
+                if span <= 65536:
+                    keys = (cols - np.int32(c0)).astype(np.uint16)
+                else:
+                    keys = (cols - np.int32(c0)).astype(np.uint32)
+                order = np.argsort(keys, kind="stable")
                 data_block = vals[order]
                 idx_block = rows[order]
                 writer.write_block(data_block, idx_block)
-                # per-column sums for this band, float64-accumulated == (cube.T @ ones)[c0:c1]
+                # per-column sums & maxes for this band, float64-accumulated == (cube.T @ ones)[c0:c1]
                 local = indptr[c0:c1 + 1] - indptr[c0]
                 nzc = np.where(np.diff(local) > 0)[0]
                 if nzc.size:
-                    colsum[c0 + nzc] = np.add.reduceat(data_block.astype(np.float64), local[nzc])
+                    d64 = data_block.astype(np.float64)
+                    starts = local[nzc]
+                    colsum[c0 + nzc] = np.add.reduceat(d64, starts)
+                    colmax[c0 + nzc] = np.maximum.reduceat(d64, starts)
 
             scan = 1 << 22                            # entries per bucket-scan chunk (bounded RAM)
             pass2 = self._pass("cube build pass 2 (sort + write)", n=0)
@@ -1934,7 +2205,7 @@ class MSIDataset:
             if isinstance(cur, CubeStore) and cur.path and \
                     os.path.abspath(cur.path) == os.path.abspath(str(out_path)):
                 self._close_cube()
-            store = writer.finalize(colsum, mean=mean, pix=pix)
+            store = writer.finalize(colsum, colmax=colmax, mean=mean, pix=pix)
             writer = None
         except BaseException:
             if writer is not None:
@@ -1967,10 +2238,8 @@ class MSIDataset:
         # window touches. Identical math to the in-RAM branch below.
         if isinstance(self._cube, CubeStore):
             return self._cube.ion(mz, tol_ppm, reduce, self.n_pixels)
-        axis, cube, _ = self._cube
-        win = mz * tol_ppm / 1e6
-        a = np.searchsorted(axis, mz - win, side="left")
-        b = np.searchsorted(axis, mz + win, side="right")
+        _axis, cube, edges = self._cube
+        a, b = _cube_bin_range(edges, cube.shape[1], mz, tol_ppm)
         if b <= a:
             return np.zeros(self.n_pixels)
         sub = cube[:, a:b]
@@ -2293,10 +2562,175 @@ def _pixel_stats(inten):
     return tic, rms, _positive_median(inten)
 
 
+@_njit(nogil=True)
+def _reduce_windows_nb(inten, a, b, mode, out_row):
+    """Compiled per-pixel window reduction: mode 0=sum, 1=max, 2=mean (float64 sums)."""
+    p = a.shape[0]
+    for j in range(p):
+        aj = a[j]
+        bj = b[j]
+        if bj > aj:
+            if mode == 1:
+                mx = inten[aj]
+                for k in range(aj + 1, bj):
+                    v = inten[k]
+                    if v > mx:
+                        mx = v
+                out_row[j] = mx
+            else:
+                s = 0.0
+                for k in range(aj, bj):
+                    s += inten[k]
+                out_row[j] = s / (bj - aj) if mode == 2 else s
+
+
+@_njit(nogil=True)
+def _search_and_reduce_nb(mz, inten, lo_arr, hi_arr, mode, out_row):
+    """Compiled binary-search + window reduction for processed-mode spectra.
+    Inclusive [lo, hi] edges matching searchsorted(left)/searchsorted(right), float64 sums."""
+    n = mz.shape[0]
+    p = lo_arr.shape[0]
+    if n == 0:
+        return
+    for j in range(p):
+        lv = lo_arr[j]
+        hv = hi_arr[j]
+        # searchsorted(mz, lv, side='left')
+        l0 = 0
+        r0 = n
+        while l0 < r0:
+            mid = (l0 + r0) >> 1
+            if mz[mid] < lv:
+                l0 = mid + 1
+            else:
+                r0 = mid
+        # searchsorted(mz, hv, side='right')
+        l1 = l0
+        r1 = n
+        while l1 < r1:
+            mid = (l1 + r1) >> 1
+            if mz[mid] <= hv:
+                l1 = mid + 1
+            else:
+                r1 = mid
+        if l1 > l0:
+            if mode == 1:
+                mx = inten[l0]
+                for k in range(l0 + 1, l1):
+                    v = inten[k]
+                    if v > mx:
+                        mx = v
+                out_row[j] = mx
+            else:
+                s = 0.0
+                for k in range(l0, l1):
+                    s += inten[k]
+                out_row[j] = s / (l1 - l0) if mode == 2 else s
+
+
+@_njit(nogil=True)
+def _bin_pixel_processed_nb(mz, inten, edges, nbins, min_intensity):
+    """Compiled Pass-1 spectrum binning for processed mode: maps each point with
+    ``inten > min_intensity`` to ``searchsorted(edges, mz, 'right') - 1`` and coalesces
+    contiguous duplicate bins in float64 before casting to float32. Returns
+    ``(cols_int32, vals_float32, sorted_ok)``; ``sorted_ok=False`` signals an unsorted
+    spectrum so the caller falls back to CSR."""
+    n = mz.shape[0]
+    ne = edges.shape[0]
+    cols = np.empty(n, dtype=np.int32)
+    vals = np.empty(n, dtype=np.float32)
+    out_n = 0
+    prev_bi = -1
+    acc = 0.0
+    for i in range(n):
+        v = inten[i]
+        if v <= min_intensity:
+            continue
+        x = mz[i]
+        # searchsorted(edges, x, side='right') - 1
+        lo = 0
+        hi = ne
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if edges[mid] <= x:
+                lo = mid + 1
+            else:
+                hi = mid
+        bi = lo - 1
+        if bi < 0 or bi >= nbins:
+            continue
+        if bi < prev_bi:
+            return cols[:0], vals[:0], False
+        if bi == prev_bi:
+            acc += v
+        else:
+            if prev_bi >= 0:
+                vf = np.float32(acc)
+                if vf != 0.0:
+                    cols[out_n] = prev_bi
+                    vals[out_n] = vf
+                    out_n += 1
+            prev_bi = bi
+            acc = v
+    if prev_bi >= 0:
+        vf = np.float32(acc)
+        if vf != 0.0:
+            cols[out_n] = prev_bi
+            vals[out_n] = vf
+            out_n += 1
+    return cols[:out_n], vals[:out_n], True
+
+
+@_njit(nogil=True)
+def _bin_pixel_shared_nb(inten, bi0, valid0, min_intensity):
+    """Compiled Pass-1 spectrum binning for continuous (shared-axis) mode."""
+    n = inten.shape[0]
+    cols = np.empty(n, dtype=np.int32)
+    vals = np.empty(n, dtype=np.float32)
+    out_n = 0
+    prev_bi = -1
+    acc = 0.0
+    for i in range(n):
+        if not valid0[i]:
+            continue
+        v = inten[i]
+        if v <= min_intensity:
+            continue
+        bi = bi0[i]
+        if bi < prev_bi:
+            return cols[:0], vals[:0], False
+        if bi == prev_bi:
+            acc += v
+        else:
+            if prev_bi >= 0:
+                vf = np.float32(acc)
+                if vf != 0.0:
+                    cols[out_n] = prev_bi
+                    vals[out_n] = vf
+                    out_n += 1
+            prev_bi = bi
+            acc = v
+    if prev_bi >= 0:
+        vf = np.float32(acc)
+        if vf != 0.0:
+            cols[out_n] = prev_bi
+            vals[out_n] = vf
+            out_n += 1
+    return cols[:out_n], vals[:out_n], True
+
+
 def _reduce_windows(inten, a, b, reduce, out_row) -> None:
     """Reduce ``inten`` over each ``[a[j], b[j])`` peak window into ``out_row`` (sum/max/mean);
     empty windows are left untouched (0). The shared per-pixel inner loop of build_features
     and features_for_rows."""
+    if _HAS_NUMBA:
+        mode = 0 if reduce == "sum" else (1 if reduce == "max" else 2)
+        _reduce_windows_nb(
+            np.ascontiguousarray(inten, dtype=np.float64),
+            np.ascontiguousarray(a, dtype=np.int64),
+            np.ascontiguousarray(b, dtype=np.int64),
+            mode, out_row)
+        return
     for j in range(len(a)):
         if b[j] > a[j]:
             seg = inten[a[j]:b[j]]

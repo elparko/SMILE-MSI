@@ -820,63 +820,156 @@ def trait_indices(X, comps: Sequence[Composition | None], *, min_features: int =
         raise ValueError(f"comps has {len(comps)} entries for {X.shape[1]} feature columns")
     keep = np.array([c is not None and bool(c.cls) for c in comps], dtype=bool)
     cs = [c for c in comps if c is not None and c.cls]
-    G = np.clip(X[:, keep], 0, None)                 # (rows, glycans)
     n = len(cs)
-    out = pd.DataFrame(index=index if index is not None else range(X.shape[0]),
-                       columns=list(TRAIT_INDEX_HELP), dtype=float)
-    out["n_glycans"] = n
+    n_rows = X.shape[0]
+    out_index = index if index is not None else range(n_rows)
     if n < max(1, min_features):
+        out = pd.DataFrame(index=out_index, columns=list(TRAIT_INDEX_HELP), dtype=float)
+        out["n_glycans"] = n
         return out
 
-    def vec(fn, dtype=float):
-        return np.array([fn(c) for c in cs], dtype=dtype)
+    G = np.clip(X if keep.all() else X[:, keep], 0, None)  # (rows, glycans)
 
-    cls = np.array([c.cls for c in cs])
-    is_oligo = cls == CLASS_OLIGO
-    is_pauci = cls == CLASS_PAUCI
-    is_hyb = cls == CLASS_HYBRID
-    is_cpx = cls == CLASS_COMPLEX
+    # Extract per-glycan metadata vectors in a single pass over ``cs``.
+    is_oligo = np.empty(n, dtype=bool)
+    is_pauci = np.empty(n, dtype=bool)
+    is_hyb = np.empty(n, dtype=bool)
+    is_cpx = np.empty(n, dtype=bool)
+    hex_v = np.empty(n, dtype=np.float64)
+    phos_v = np.empty(n, dtype=np.float64)
+    fuc = np.empty(n, dtype=bool)
+    sia = np.empty(n, dtype=bool)
+    ant = np.empty(n, dtype=np.float64)
+    sia_v = np.empty(n, dtype=np.float64)
+    gal_min = np.empty(n, dtype=np.float64)
+    neugc_v = np.empty(n, dtype=np.float64)
+    hnk1 = np.empty(n, dtype=bool)
+    sulf = np.empty(n, dtype=bool)
+    glca = np.empty(n, dtype=bool)
+    ag = np.empty(n, dtype=bool)
+    phos_b = np.empty(n, dtype=bool)
+    for j, c in enumerate(cs):
+        cls_j = c.cls
+        is_oligo[j] = cls_j == CLASS_OLIGO
+        is_pauci[j] = cls_j == CLASS_PAUCI
+        is_hyb[j] = cls_j == CLASS_HYBRID
+        is_cpx[j] = cls_j == CLASS_COMPLEX
+        hex_v[j] = c.hex
+        phos_v[j] = c.phos
+        fuc[j] = c.fucosylated
+        sia[j] = c.sialylated
+        ant[j] = c.antennae_max
+        sia_v[j] = c.sialic
+        gal_min[j] = c.galactoses_min
+        neugc_v[j] = c.neugc
+        hnk1[j] = c.hnk1_candidate
+        sulf[j] = c.sulfated
+        glca[j] = c.glucuronylated
+        ag[j] = c.alpha_gal_possible or cls_j == CLASS_HYBRID
+        phos_b[j] = c.phosphorylated
+
     is_proc = is_hyb | is_cpx
-    total = G.sum(1)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        def frac(mask):
-            return np.where(total > 0, G[:, mask].sum(1) / total, np.nan)
+    man = is_oligo & (hex_v >= 5) & (hex_v <= 9) & (phos_v == 0)
+    gal = np.minimum(gal_min, ant)
 
-        out["total_glycan"] = total
-        out["oligomannose_fraction"] = frac(is_oligo)
-        out["paucimannose_fraction"] = frac(is_pauci)
-        out["hybrid_fraction"] = frac(is_hyb)
-        out["complex_fraction"] = frac(is_cpx)
-        oc = G[:, is_oligo].sum(1) + G[:, is_cpx].sum(1)
-        out["processing_index"] = np.where(oc > 0, G[:, is_cpx].sum(1) / oc, np.nan)
-        man = is_oligo & (vec(lambda c: c.hex) >= 5) & (vec(lambda c: c.hex) <= 9) \
-            & (vec(lambda c: c.phos) == 0)
+    # Stack all 18 linear projections into one (n, 18) weight matrix so every
+    # numerator/denominator is computed in a single BLAS dgemm (G @ W) instead of
+    # ~20 repeated boolean column copies of G.
+    W = np.empty((n, 18), dtype=np.float64)
+    W[:, 0] = 1.0                           # total
+    W[:, 1] = is_oligo                      # s_oligo
+    W[:, 2] = is_pauci                      # s_pauci
+    W[:, 3] = is_hyb                        # s_hyb
+    W[:, 4] = is_cpx                        # s_cpx
+    W[:, 5] = man                           # mm
+    W[:, 6] = np.where(man, hex_v, 0.0)     # mm_hex
+    W[:, 7] = is_proc & fuc                 # s_proc_fuc
+    W[:, 8] = is_proc & sia                 # s_proc_sia
+    W[:, 9] = np.where(is_proc, ant, 0.0)   # ant_w
+    W[:, 10] = np.where(is_proc, sia_v, 0.0)  # sia_proc_w
+    W[:, 11] = np.where(is_cpx, ant, 0.0)   # ant_c
+    W[:, 12] = np.where(is_cpx, gal, 0.0)   # gal_c
+    W[:, 13] = sia_v                        # sia_w
+    W[:, 14] = neugc_v                      # neugc_w
+    W[:, 15] = hnk1                         # s_hnk1
+    W[:, 16] = sulf                         # s_sulf
+    W[:, 17] = glca                         # s_glca
+    W_ag = (is_proc & ag).astype(np.float64)
+    W_m6p = (is_oligo & phos_b).astype(np.float64)
+    W_all = np.column_stack([W, W_ag, W_m6p])
+
+    if not np.isnan(G).any():
+        S = G @ W_all
+        total = S[:, 0]
+        s_oligo = S[:, 1]
+        s_pauci = S[:, 2]
+        s_hyb = S[:, 3]
+        s_cpx = S[:, 4]
+        mm = S[:, 5]
+        mm_hex = S[:, 6]
+        s_proc_fuc = S[:, 7]
+        s_proc_sia = S[:, 8]
+        ant_w = S[:, 9]
+        sia_proc_w = S[:, 10]
+        ant_c = S[:, 11]
+        gal_c = S[:, 12]
+        sia_w = S[:, 13]
+        neugc_w = S[:, 14]
+        s_hnk1 = S[:, 15]
+        s_sulf = S[:, 16]
+        s_glca = S[:, 17]
+        s_proc_ag = S[:, 18]
+        s_oligo_m6p = S[:, 19]
+    else:
+        # Preserve exact NaN isolation when a NaN sits in a non-selected column.
+        total = G.sum(1)
+        s_oligo = G[:, is_oligo].sum(1)
+        s_pauci = G[:, is_pauci].sum(1)
+        s_hyb = G[:, is_hyb].sum(1)
+        s_cpx = G[:, is_cpx].sum(1)
         mm = G[:, man].sum(1)
-        out["mean_mannose"] = np.where(mm > 0, (G[:, man] * vec(lambda c: c.hex)[man]).sum(1) / mm, np.nan)
-        proc = G[:, is_proc].sum(1)
-        fuc = vec(lambda c: c.fucosylated, bool)
-        sia = vec(lambda c: c.sialylated, bool)
-        out["fucosylation_index"] = np.where(proc > 0, G[:, is_proc & fuc].sum(1) / proc, np.nan)
-        out["sialylation_index"] = np.where(proc > 0, G[:, is_proc & sia].sum(1) / proc, np.nan)
-        ant = vec(lambda c: c.antennae_max)
+        mm_hex = (G[:, man] * hex_v[man]).sum(1)
+        s_proc_fuc = G[:, is_proc & fuc].sum(1)
+        s_proc_sia = G[:, is_proc & sia].sum(1)
         ant_w = (G[:, is_proc] * ant[is_proc]).sum(1)
-        out["sialic_per_antenna"] = np.where(
-            ant_w > 0, (G[:, is_proc] * vec(lambda c: c.sialic)[is_proc]).sum(1) / ant_w, np.nan)
-        cpx = G[:, is_cpx].sum(1)
+        sia_proc_w = (G[:, is_proc] * sia_v[is_proc]).sum(1)
         ant_c = (G[:, is_cpx] * ant[is_cpx]).sum(1)
-        gal = np.minimum(vec(lambda c: c.galactoses_min), ant)
-        out["galactosylation_index"] = np.where(ant_c > 0, (G[:, is_cpx] * gal[is_cpx]).sum(1) / ant_c, np.nan)
-        out["antennarity"] = np.where(cpx > 0, ant_c / cpx, np.nan)
-        sia_w = (G * vec(lambda c: c.sialic)).sum(1)
-        out["neugc_fraction"] = np.where(sia_w > 0, (G * vec(lambda c: c.neugc)).sum(1) / sia_w, np.nan)
-        out["hnk1_fraction"] = frac(vec(lambda c: c.hnk1_candidate, bool))
-        out["sulfation_fraction"] = frac(vec(lambda c: c.sulfated, bool))
-        out["glucuronyl_fraction"] = frac(vec(lambda c: c.glucuronylated, bool))
-        ag = vec(lambda c: c.alpha_gal_possible or c.cls == CLASS_HYBRID, bool)
-        out["alpha_gal_fraction"] = np.where(proc > 0, G[:, is_proc & ag].sum(1) / proc, np.nan)
-        olig = G[:, is_oligo].sum(1)
-        out["m6p_fraction"] = np.where(olig > 0, G[:, is_oligo & vec(lambda c: c.phosphorylated, bool)].sum(1) / olig, np.nan)
-    return out
+        gal_c = (G[:, is_cpx] * gal[is_cpx]).sum(1)
+        sia_w = (G * sia_v).sum(1)
+        neugc_w = (G * neugc_v).sum(1)
+        s_hnk1 = G[:, hnk1].sum(1)
+        s_sulf = G[:, sulf].sum(1)
+        s_glca = G[:, glca].sum(1)
+        s_proc_ag = G[:, is_proc & ag].sum(1)
+        s_oligo_m6p = G[:, is_oligo & phos_b].sum(1)
+
+    oc = s_oligo + s_cpx
+    proc = s_hyb + s_cpx
+    with np.errstate(invalid="ignore", divide="ignore"):
+        pos_total = total > 0
+        pos_proc = proc > 0
+        data = {
+            "oligomannose_fraction": np.where(pos_total, s_oligo / total, np.nan),
+            "paucimannose_fraction": np.where(pos_total, s_pauci / total, np.nan),
+            "hybrid_fraction": np.where(pos_total, s_hyb / total, np.nan),
+            "complex_fraction": np.where(pos_total, s_cpx / total, np.nan),
+            "processing_index": np.where(oc > 0, s_cpx / oc, np.nan),
+            "mean_mannose": np.where(mm > 0, mm_hex / mm, np.nan),
+            "fucosylation_index": np.where(pos_proc, s_proc_fuc / proc, np.nan),
+            "sialylation_index": np.where(pos_proc, s_proc_sia / proc, np.nan),
+            "sialic_per_antenna": np.where(ant_w > 0, sia_proc_w / ant_w, np.nan),
+            "galactosylation_index": np.where(ant_c > 0, gal_c / ant_c, np.nan),
+            "antennarity": np.where(s_cpx > 0, ant_c / s_cpx, np.nan),
+            "neugc_fraction": np.where(sia_w > 0, neugc_w / sia_w, np.nan),
+            "hnk1_fraction": np.where(pos_total, s_hnk1 / total, np.nan),
+            "sulfation_fraction": np.where(pos_total, s_sulf / total, np.nan),
+            "glucuronyl_fraction": np.where(pos_total, s_glca / total, np.nan),
+            "alpha_gal_fraction": np.where(pos_proc, s_proc_ag / proc, np.nan),
+            "m6p_fraction": np.where(s_oligo > 0, s_oligo_m6p / s_oligo, np.nan),
+            "n_glycans": np.full(n_rows, n, dtype=int),
+            "total_glycan": total,
+        }
+    return pd.DataFrame(data, index=out_index)
 
 
 def flux_ratios(X, comps: Sequence[Composition | None], *, edges: Sequence[Edge] | None = None,

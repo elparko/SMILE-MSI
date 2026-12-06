@@ -72,7 +72,7 @@ HILITE = "#FFC857"          # amber: picked dendrogram branches + their pixels o
 # white canvas in light mode would wash low-intensity pixels into the page. So these views
 # are deliberately DECOUPLED from palette(Base); pin them with :func:`dark_image_view` and
 # :func:`retheme_open_plots` leaves them dark on a live Light/Dark switch.
-ION_CANVAS_BG = "#0E1013"
+ION_CANVAS_BG = "#090A0D"
 
 
 def hex_to_rgba(hex_color: str, alpha: int = 255) -> tuple:
@@ -205,82 +205,696 @@ def run_components(ds, mzs, method, n, tol_ppm, norm, mask=None):
 # Helpers
 # --------------------------------------------------------------------------- #
 
-# Item-view headers (QTableWidget / QTreeView) are drawn by the native macOS style
-# with a light background even on a dark window — the one element that breaks dark
-# mode. Re-style them (and a few other native-light surfaces) off the active palette
-# so they track light *and* dark automatically. palette(...) resolves at paint time.
-_THEME_QSS = """
-QHeaderView::section {
-    background-color: palette(button);
-    color: palette(button-text);
+# --------------------------------------------------------------------------- #
+# Design tokens — "Canvas-first studio" (Linear / Figma-style calm scientific UI)
+# --------------------------------------------------------------------------- #
+# ONE table of surface / ink / hairline colours per appearance. Everything visual — the
+# app QSS, the Qt palette, the pyqtgraph plot background/axes, the command palette, the
+# top bar, the gallery cards — reads from here, so a live Light/Dark switch re-themes the
+# whole window from one place. Dark is a deep obsidian canvas with three layered surfaces
+# and translucent-white hairlines; light is its crisp paper-white twin. The emerald ACCENT
+# is reserved for the few things that should pop: the active tab underline, focus rings,
+# the primary CTA, the selection cursor.
+_TOKENS = {
+    "dark": {
+        "canvas":        "#090A0D",   # plot / image canvas — the deepest layer
+        "window":        "#111318",   # chrome: top bar, inspector, status line, pages
+        "surface":       "#161920",   # inputs, tables, lists, cards
+        "raised":        "#1D212B",   # menus, tooltips, popovers, palette card
+        "alt_row":       "#14171D",   # alternating table rows
+        "hairline":      "#24272E",   # ≈ rgba(255,255,255,0.08) over the window
+        "hairline_strong": "#2F333C", # input / dropdown borders (a touch more present)
+        "hover":         "rgba(255,255,255,0.06)",
+        "pressed":       "rgba(255,255,255,0.10)",
+        "fill_soft":     "rgba(255,255,255,0.04)",   # resting fill of secondary buttons
+        "checked":       "rgba(79,165,107,0.16)",    # toggled-on ghost button
+        "selection":     "rgba(79,165,107,0.22)",    # item-view selection (calm, not solid)
+        "selection_cell": "rgba(79,165,107,0.12)",
+        "text":          "#E6E8EC",
+        "text_muted":    "#9298A3",
+        "text_faint":    "#6B717C",
+        "plot_fg":       "#A3A9B4",   # pyqtgraph axes / ticks / labels on the canvas
+        "trace_blue":    "#6BA8F8",   # base spectrum trace on obsidian canvas
+        "canvas_frame":  "#20232A",   # hairline frame around dark specimen canvas
+        "handle":        "#E6E8EC",
+    },
+    "light": {
+        "canvas":        "#FFFFFF",
+        "window":        "#F6F7F9",
+        "surface":       "#FFFFFF",
+        "raised":        "#FFFFFF",
+        "alt_row":       "#F9FAFB",
+        "hairline":      "#E4E6EB",
+        "hairline_strong": "#D4D7DE",
+        "hover":         "rgba(15,18,25,0.05)",
+        "pressed":       "rgba(15,18,25,0.09)",
+        "fill_soft":     "#FFFFFF",
+        "checked":       "rgba(79,165,107,0.14)",
+        "selection":     "rgba(79,165,107,0.18)",
+        "selection_cell": "rgba(79,165,107,0.10)",
+        "text":          "#15171C",
+        "text_muted":    "#5A616D",
+        "text_faint":    "#8A909B",
+        "plot_fg":       "#3E4450",
+        "trace_blue":    "#1D4ED8",   # crisp deep royal blue on white spectrum canvas
+        "canvas_frame":  "#C8CDD7",   # deliberate matte hairline frame around dark tissue stage
+        "handle":        "#FFFFFF",
+    },
+}
+
+
+def theme_tokens(mode: str | None = None) -> dict:
+    """The design tokens for ``mode`` (``"dark"`` / ``"light"``) — or, with no argument,
+    for the appearance currently applied to the QApplication palette."""
+    if mode not in _TOKENS:
+        mode = "dark"
+        app = QtWidgets.QApplication.instance()
+        if app is not None and app.palette().color(QtGui.QPalette.Window).lightness() >= 128:
+            mode = "light"
+    return dict(_TOKENS[mode], mode=mode)
+
+
+def is_dark_theme() -> bool:
+    return theme_tokens()["mode"] == "dark"
+
+
+# Modern application-wide QSS generated from the tokens above. Eliminates the raw beveled
+# Fusion chrome across tabs, inputs, scrollbars, sliders, menus, tooltips, splitters, status
+# bars, progress bars, group boxes, item views, and check/radio indicators while preserving
+# high contrast in both themes. Built per-appearance so a live toggle (set_theme) re-themes
+# every widget cleanly.
+def _theme_qss(t: dict) -> str:
+    return f"""
+/* ---- Tabs --------------------------------------------------------------------------- */
+QTabWidget::pane {{
+    border: none;
+    border-top: 1px solid {t['hairline']};
+    background-color: {t['window']};
+}}
+QTabWidget::tab-bar {{ left: 0px; }}
+QTabBar {{ qproperty-drawBase: 0; background: transparent; }}
+QTabBar::tab {{
+    background: transparent;
+    color: {t['text_muted']};
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 6px 12px;
+    margin-right: 2px;
+    font-weight: 500;
+}}
+QTabBar::tab:hover {{
+    color: {t['text']};
+}}
+QTabBar::tab:selected {{
+    color: {t['text']};
+    border-bottom: 2px solid {ACCENT};
+    font-weight: 600;
+}}
+QTabBar::tab:disabled {{
+    color: {t['text_faint']};
+}}
+
+/* ---- Buttons ------------------------------------------------------------------------ */
+/* Secondary buttons: a soft fill + hairline, never a heavy grey slab. */
+QPushButton {{
+    background-color: {t['fill_soft']};
+    color: {t['text']};
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 6px;
+    padding: 4px 11px;
+    min-height: 18px;
+}}
+QPushButton:hover {{
+    background-color: {t['hover']};
+    border-color: {t['hairline_strong']};
+}}
+QPushButton:pressed {{
+    background-color: {t['pressed']};
+}}
+QPushButton:checked {{
+    background-color: {t['checked']};
+    border: 1px solid {ACCENT};
+    color: {t['text']};
+}}
+QPushButton:focus {{
+    border: 1px solid {ACCENT};
+}}
+QPushButton:disabled {{
+    color: {t['text_faint']};
+    border-color: {t['hairline']};
+    background-color: transparent;
+}}
+
+/* Tool buttons are toolbar actions: borderless ghost buttons by default — transparent
+   until hover, then a soft translucent pill. */
+QToolButton {{
+    background-color: transparent;
+    color: {t['text']};
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 7px;
+}}
+QToolButton:hover {{
+    background-color: {t['hover']};
+}}
+QToolButton:pressed {{
+    background-color: {t['pressed']};
+}}
+QToolButton:checked {{
+    background-color: {t['checked']};
+    color: {t['text']};
+}}
+QToolButton:focus {{
+    border: 1px solid transparent;
+}}
+QToolButton:disabled {{
+    color: {t['text_faint']};
+}}
+QToolButton[autoRaise="true"] {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
     padding: 4px 6px;
+}}
+QToolButton[autoRaise="true"]:hover {{
+    background-color: {t['hover']};
+}}
+QToolButton[autoRaise="true"]:pressed {{
+    background-color: {t['pressed']};
+}}
+QToolButton[autoRaise="true"]:checked {{
+    background-color: {t['checked']};
+}}
+
+/* Ghost scopes — containers tagged with ghostZone="true" (ionWorkspace, inspector,
+   topBar, segToolbar) and standalone ghost="true" buttons render borderless until hover.
+   Using a property selector (specificity 0,1,2) instead of an #id descendant (1,0,2)
+   ensures #primaryAction and #dangerAction (1,0,1) ALWAYS win cleanly everywhere. */
+QWidget[ghostZone="true"] QPushButton, QPushButton[ghost="true"] {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 8px;
+    color: {t['text']};
+}}
+QWidget[ghostZone="true"] QPushButton, QWidget[ghostZone="true"] QToolButton {{
+    qproperty-iconSize: 14px 14px;
+}}
+QWidget[ghostZone="true"] QPushButton:hover, QPushButton[ghost="true"]:hover {{
+    background-color: {t['hover']};
+    border-color: transparent;
+}}
+QWidget[ghostZone="true"] QPushButton:pressed, QPushButton[ghost="true"]:pressed {{
+    background-color: {t['pressed']};
+}}
+QWidget[ghostZone="true"] QPushButton:checked, QPushButton[ghost="true"]:checked {{
+    background-color: {t['checked']};
+    border-color: transparent;
+}}
+QWidget[ghostZone="true"] QPushButton:focus, QPushButton[ghost="true"]:focus {{
+    border: 1px solid transparent;
+}}
+QWidget[ghostZone="true"] QPushButton:disabled, QPushButton[ghost="true"]:disabled {{
+    color: {t['text_faint']};
+    background-color: transparent;
+    border-color: transparent;
+}}
+
+/* ---- Inputs ------------------------------------------------------------------------- */
+QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {{
+    background-color: {t['surface']};
+    color: {t['text']};
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 6px;
+    padding: 4px 8px;
+    selection-background-color: {t['selection']};
+    selection-color: {t['text']};
+}}
+QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover {{
+    border-color: {t['text_faint']};
+}}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus,
+QPlainTextEdit:focus, QTextEdit:focus {{
+    border: 1px solid {ACCENT};
+}}
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
+QPlainTextEdit:disabled, QTextEdit:disabled {{
+    color: {t['text_faint']};
+    background-color: {t['window']};
+    border-color: {t['hairline']};
+}}
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
     border: none;
-    border-right: 1px solid palette(mid);
-    border-bottom: 1px solid palette(mid);
-}
-QHeaderView::section:hover { background-color: palette(midlight); }
-QTableCornerButton::section {
-    background-color: palette(button);
+    background: transparent;
+    width: 16px;
+}}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {{
+    background-color: {t['hover']};
+    border-radius: 3px;
+}}
+
+/* ---- Scrollbars --------------------------------------------------------------------- */
+QScrollBar:vertical {{
+    width: 8px;
+    background: transparent;
+    margin: 2px 1px;
     border: none;
-    border-right: 1px solid palette(mid);
-    border-bottom: 1px solid palette(mid);
-}
-QTableView {
-    gridline-color: palette(mid);
-    selection-background-color: palette(highlight);
-    selection-color: palette(highlighted-text);
-}
+}}
+QScrollBar::handle:vertical {{
+    background-color: {t['hairline_strong']};
+    border-radius: 3px;
+    min-height: 28px;
+}}
+QScrollBar::handle:vertical:hover, QScrollBar::handle:vertical:pressed {{
+    background-color: {t['text_faint']};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0px;
+    width: 0px;
+    border: none;
+    background: none;
+}}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: none;
+}}
+QScrollBar:horizontal {{
+    height: 8px;
+    background: transparent;
+    margin: 1px 2px;
+    border: none;
+}}
+QScrollBar::handle:horizontal {{
+    background-color: {t['hairline_strong']};
+    border-radius: 3px;
+    min-width: 28px;
+}}
+QScrollBar::handle:horizontal:hover, QScrollBar::handle:horizontal:pressed {{
+    background-color: {t['text_faint']};
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    height: 0px;
+    width: 0px;
+    border: none;
+    background: none;
+}}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: none;
+}}
+QAbstractScrollArea {{ border: none; }}
+QScrollArea {{ background: transparent; border: none; }}
+
+/* ---- Sliders ------------------------------------------------------------------------ */
+QSlider::groove:horizontal {{
+    height: 4px;
+    background-color: {t['hairline_strong']};
+    border-radius: 2px;
+}}
+QSlider::sub-page:horizontal {{
+    background-color: {ACCENT};
+    border-radius: 2px;
+}}
+QSlider::handle:horizontal {{
+    width: 12px;
+    height: 12px;
+    margin: -5px 0;
+    border-radius: 7px;
+    background-color: {t['handle']};
+    border: 2px solid {ACCENT};
+}}
+QSlider::handle:horizontal:hover {{
+    background-color: {ACCENT_HOVER};
+    border-color: {ACCENT_HOVER};
+}}
+QSlider::groove:vertical {{
+    width: 4px;
+    background-color: {t['hairline_strong']};
+    border-radius: 2px;
+}}
+QSlider::add-page:vertical {{
+    background-color: {ACCENT};
+    border-radius: 2px;
+}}
+QSlider::handle:vertical {{
+    width: 12px;
+    height: 12px;
+    margin: 0 -5px;
+    border-radius: 7px;
+    background-color: {t['handle']};
+    border: 2px solid {ACCENT};
+}}
+QSlider::handle:vertical:hover {{
+    background-color: {ACCENT_HOVER};
+    border-color: {ACCENT_HOVER};
+}}
+
+/* ---- Menus & MenuBar ---------------------------------------------------------------- */
+QMenuBar {{
+    background-color: transparent;
+    color: {t['text']};
+    border: none;
+    padding: 0px 2px;
+}}
+QMenuBar::item {{
+    background: transparent;
+    color: {t['text_muted']};
+    padding: 4px 9px;
+    border-radius: 6px;
+}}
+QMenuBar::item:selected {{
+    background-color: {t['hover']};
+    color: {t['text']};
+}}
+QMenu {{
+    background-color: {t['raised']};
+    color: {t['text']};
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 8px;
+    padding: 4px;
+}}
+QMenu::item {{
+    padding: 5px 24px 5px 12px;
+    border-radius: 5px;
+}}
+QMenu::item:selected {{
+    background-color: {t['hover']};
+    color: {t['text']};
+}}
+QMenu::item:disabled {{
+    color: {t['text_faint']};
+}}
+QMenu::separator {{
+    height: 1px;
+    background-color: {t['hairline']};
+    margin: 4px 8px;
+}}
+
+/* ---- Tooltips, Splitters, StatusBar, ProgressBar, GroupBox -------------------------- */
+QToolTip {{
+    background-color: {t['raised']};
+    color: {t['text']};
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 6px;
+    padding: 5px 9px;
+}}
+QSplitter::handle {{
+    background-color: {t['hairline']};
+}}
+QSplitter::handle:horizontal {{
+    width: 1px;
+}}
+QSplitter::handle:vertical {{
+    height: 1px;
+}}
+QSplitter::handle:hover {{
+    background-color: {ACCENT};
+}}
+QStatusBar {{
+    background-color: {t['window']};
+    color: {t['text_muted']};
+    border-top: 1px solid {t['hairline']};
+    font-size: 11px;
+    min-height: 22px;
+}}
+QStatusBar::item {{
+    border: none;
+}}
+QStatusBar QLabel {{ color: {t['text_muted']}; }}
+QProgressBar {{
+    background-color: {t['hairline']};
+    border: none;
+    border-radius: 3px;
+    text-align: center;
+    min-height: 4px;
+    max-height: 6px;
+}}
+QProgressBar::chunk {{
+    background-color: {ACCENT};
+    border-radius: 3px;
+}}
+QGroupBox {{
+    border: 1px solid {t['hairline']};
+    border-radius: 8px;
+    margin-top: 10px;
+    padding: 10px 8px 8px 8px;
+    font-weight: 600;
+}}
+QGroupBox::title {{
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 10px;
+    padding: 0 5px;
+    color: {t['text']};
+}}
+
+/* ---- Item Views & Headers ----------------------------------------------------------- */
+QHeaderView {{ background: transparent; border: none; }}
+QHeaderView::section {{
+    background-color: {t['surface']};
+    color: {t['text_muted']};
+    padding: 5px 8px;
+    border: none;
+    border-bottom: 1px solid {t['hairline']};
+    font-weight: 600;
+}}
+QHeaderView::section:hover {{
+    color: {t['text']};
+}}
+QTableCornerButton::section {{
+    background-color: {t['surface']};
+    border: none;
+    border-bottom: 1px solid {t['hairline']};
+}}
+QTableView, QTreeView, QListView {{
+    background-color: {t['surface']};
+    alternate-background-color: {t['alt_row']};
+    selection-background-color: transparent;   /* ::item:selected paints the (single) tint */
+    selection-color: {t['text']};
+    outline: none;
+    border: 1px solid {t['hairline']};
+    border-radius: 8px;
+}}
+QTableView {{
+    gridline-color: {t['hairline']};
+}}
+QTableView::item:hover, QTreeView::item:hover, QListView::item:hover {{
+    background-color: {t['hover']};
+}}
+QTableView::item:selected, QTreeView::item:selected, QListView::item:selected {{
+    background-color: {t['selection']};
+    color: {t['text']};
+}}
+/* QTableView composites the item-selected tint twice (row panel + cell), so it gets half
+   the alpha to land on the same calm tint as lists and trees. */
+QTableView::item:selected {{
+    background-color: {t['selection_cell']};
+}}
+QTreeView::item, QListView::item {{
+    padding: 3px 6px;
+    border-radius: 4px;
+}}
+QAbstractItemView::indicator {{
+    width: 13px;
+    height: 13px;
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 4px;
+    background-color: {t['surface']};
+}}
+QAbstractItemView::indicator:checked {{
+    background-color: {ACCENT};
+    border-color: {ACCENT};
+}}
+QAbstractItemView::indicator:indeterminate {{
+    background-color: {t['checked']};
+    border-color: {ACCENT};
+}}
+
+/* ---- CheckBox & RadioButton --------------------------------------------------------- */
+QCheckBox, QRadioButton {{
+    spacing: 6px;
+    background: transparent;
+}}
+QCheckBox::indicator {{
+    width: 14px;
+    height: 14px;
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 4px;
+    background-color: {t['surface']};
+}}
+QCheckBox::indicator:hover {{
+    border-color: {ACCENT};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {ACCENT};
+    border-color: {ACCENT};
+}}
+QCheckBox::indicator:disabled {{
+    border-color: {t['hairline']};
+    background-color: {t['window']};
+}}
+QRadioButton::indicator {{
+    width: 14px;
+    height: 14px;
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 8px;
+    background-color: {t['surface']};
+}}
+QRadioButton::indicator:hover {{
+    border-color: {ACCENT};
+}}
+QRadioButton::indicator:checked {{
+    background-color: {ACCENT};
+    border: 1px solid {ACCENT};
+}}
+QRadioButton::indicator:disabled {{
+    border-color: {t['hairline']};
+    background-color: {t['window']};
+}}
 """
 
+
 # Button tiers — object-name-scoped so only buttons built through the factories below
-# (which set the objectName) are restyled; every other QPushButton keeps its native look.
+# (which set the objectName) get their semantic accent/danger/menu/help styling.
 # ``primaryAction`` is the one accent-filled run/apply button per screen; ``dangerAction``
 # tints destructive verbs (Delete / Reset / Wipe) red. Both track the centralized ACCENT /
-# C44E52 palette colours, so a single edit re-themes every primary/destructive button.
-_BUTTON_QSS = f"""
+# DANGER colours, so a single edit re-themes every primary/destructive button.
+def _button_qss(t: dict) -> str:
+    return f"""
 QPushButton#primaryAction {{
     background-color: {ACCENT};
     color: white;
-    border: none;
-    border-radius: 4px;
-    padding: 5px 14px;
+    border: 1px solid {ACCENT};
+    border-radius: 6px;
+    padding: 4px 13px;
     font-weight: 600;
 }}
-QPushButton#primaryAction:hover    {{ background-color: {ACCENT_HOVER}; }}
-QPushButton#primaryAction:pressed  {{ background-color: {ACCENT_PRESSED}; }}
-QPushButton#primaryAction:disabled {{ background-color: palette(button); color: {MUTED_FG}; }}
+QPushButton#primaryAction:hover    {{ background-color: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
+QPushButton#primaryAction:pressed  {{ background-color: {ACCENT_PRESSED}; border-color: {ACCENT_PRESSED}; }}
+QPushButton#primaryAction:focus    {{ border: 1px solid {ACCENT_HOVER}; }}
+QPushButton#primaryAction:disabled {{ background-color: {t['hover']}; border-color: transparent; color: {t['text_faint']}; }}
 QPushButton#dangerAction {{ color: {DANGER}; }}
-QPushButton#dangerAction:disabled {{ color: {MUTED_FG}; }}
+QPushButton#dangerAction:hover {{ border-color: {DANGER}; }}
+QPushButton#dangerAction:disabled {{ color: {t['text_faint']}; }}
 
 /* Menu / popover tool-buttons built through the factories (ControlBar.add_more,
-   menu_button, RegionMultiSelect). A calm bordered pill that reads as a button and matches
-   the native push-buttons around it. The drop-a-menu arrow is the SAME drawn chevron as a
-   native QComboBox — see ``_dropdown_qss`` for the ``::menu-indicator`` rule — so the
-   factories no longer append a literal "▾" (that doubled the arrow). The right padding
-   below reserves the gutter that chevron sits in. */
+   menu_button, RegionMultiSelect). A dropdown, so it keeps a calm hairline box that
+   matches the combos beside it. The drop-a-menu arrow is the SAME drawn chevron as a
+   QComboBox — see ``_dropdown_qss`` for the ``::menu-indicator`` rule. */
 QToolButton#menuButton {{
-    border: 1px solid palette(mid);
-    border-radius: 5px;
-    padding: 4px 22px 4px 10px;
-    color: palette(button-text);
-    background-color: palette(button);
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 6px;
+    padding: 4px 22px 4px 9px;
+    color: {t['text']};
+    background-color: {t['fill_soft']};
 }}
-QToolButton#menuButton:hover   {{ background-color: palette(midlight); }}
-QToolButton#menuButton:pressed {{ background-color: palette(mid); }}
-QToolButton#menuButton:disabled {{ color: {MUTED_FG}; border-color: palette(button); }}
+QToolButton#menuButton:hover   {{ background-color: {t['hover']}; }}
+QToolButton#menuButton:pressed {{ background-color: {t['pressed']}; }}
+QToolButton#menuButton:focus   {{ border: 1px solid {ACCENT}; }}
+QToolButton#menuButton:disabled {{ color: {t['text_faint']}; border-color: {t['hairline']}; }}
 
 /* Glossary "?" — a round help badge, NOT a dropdown: drop the menu arrow and the flat
    look so it reads as "help on this view" wherever it sits. Muted until hover. */
 QToolButton#glossaryHelp {{
-    border: 1px solid palette(mid);
+    border: 1px solid {t['hairline_strong']};
     border-radius: 9px;                /* half of the fixed 18px → a clean circle */
     padding: 0px;
-    color: {MUTED_FG};
+    color: {t['text_muted']};
+    font-weight: 700;
+    background-color: transparent;
+}}
+QToolButton#glossaryHelp:hover {{ background-color: {t['hover']}; color: {t['text']}; }}
+QToolButton#glossaryHelp::menu-indicator {{ image: none; width: 0px; }}
+
+/* ---- Top bar (menus · view tabs · omnibox · queue · theme) ------------------------- */
+QWidget#topBar {{
+    background-color: {t['window']};
+    border-bottom: 1px solid {t['hairline']};
+}}
+QTabBar#viewTabStrip {{ background: transparent; border: none; }}
+QTabBar#viewTabStrip::tab {{
+    padding: 0px 11px;
+    height: 38px;
+    margin: 0px 1px;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: {t['text_muted']};
+    font-weight: 500;
+}}
+QTabBar#viewTabStrip::tab:hover {{ color: {t['text']}; }}
+QTabBar#viewTabStrip::tab:selected {{
+    color: {t['text']};
+    border-bottom: 2px solid {ACCENT};
+    font-weight: 600;
+}}
+QToolButton#quickSearchBtn {{
+    background-color: {t['surface']};
+    color: {t['text_muted']};
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 7px;
+    padding: 0px 10px 0px 8px;
+    text-align: left;
+}}
+QToolButton#quickSearchBtn:hover {{
+    color: {t['text']};
+    border-color: {t['text_faint']};
+}}
+QLabel#topBarDivider {{ background-color: {t['hairline']}; }}
+
+/* ---- Inspector (right dock) --------------------------------------------------------- */
+QWidget#inspector {{ background-color: {t['window']}; }}
+QTabWidget#inspectorTabs::pane {{ border: none; border-top: 1px solid {t['hairline']}; }}
+QTabWidget#inspectorTabs > QTabBar::tab {{
+    padding: 9px 10px 7px 10px;
+    margin: 0px;
+    font-size: 12px;
+}}
+QLabel#inspectorTitle {{
+    color: {t['text_muted']};
+    font-size: 10px;
     font-weight: 700;
 }}
-QToolButton#glossaryHelp:hover {{ background-color: palette(midlight); color: palette(button-text); }}
-QToolButton#glossaryHelp::menu-indicator {{ image: none; width: 0px; }}
+QFrame#inspectorCard {{
+    background-color: {t['surface']};
+    border: 1px solid {t['hairline']};
+    border-radius: 8px;
+}}
+
+/* ---- Spectrum drawer header + readouts ---------------------------------------------- */
+QWidget#specHeader {{
+    background-color: {t['window']};
+    border-top: 1px solid {t['hairline']};
+    border-bottom: 1px solid {t['hairline']};
+}}
+QWidget#ionToolbar {{
+    background-color: {t['window']};
+    border-bottom: 1px solid {t['hairline']};
+}}
+QLabel#specTitle {{ color: {t['text']}; font-weight: 600; }}
+QLabel#ionActiveReadout {{ color: {t['text']}; font-weight: 600; }}
+QLabel#ionHoverReadout {{ color: {t['text_muted']}; }}
+QLabel#specKeyHint {{ color: {t['text_muted']}; font-size: 11px; }}
+QDoubleSpinBox#rangeSpin {{ padding: 3px 4px 3px 6px; }}
+QFrame#ionCanvasFrame {{
+    background-color: {ION_CANVAS_BG};
+    border: 1px solid {t['canvas_frame']};
+    border-radius: 6px;
+}}
+QLabel#datasetMetaStrip {{
+    color: {t['text_muted']};
+    background-color: {t['surface']};
+    border-bottom: 1px solid {t['hairline']};
+    padding: 5px 10px;
+    font-size: 11px;
+}}
+QTableWidget#featTable QHeaderView::section {{
+    padding: 4px 5px;
+}}
 """
+
+
+_THEME_QSS = _theme_qss(_TOKENS["dark"])     # back-compat: the dark sheets as module constants
+_BUTTON_QSS = _button_qss(_TOKENS["dark"])
 
 
 # Where the per-theme chevron PNGs are cached. One file per colour so a live Light/Dark
@@ -344,167 +958,211 @@ def _paint_chevron(color: str, size: int) -> QtGui.QPixmap:
     return pm
 
 
-def _dropdown_qss(arrow: str, arrow_muted: str) -> str:
+def _paint_checkmark(color: str, size: int) -> QtGui.QPixmap:
+    """A crisp hand-painted checkmark for ``QCheckBox::indicator:checked``."""
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    pen = QtGui.QPen(QtGui.QColor(color))
+    pen.setWidthF(size * 0.14)
+    pen.setCapStyle(QtCore.Qt.RoundCap)
+    pen.setJoinStyle(QtCore.Qt.RoundJoin)
+    p.setPen(pen)
+    s = size
+    p.drawPolyline([QtCore.QPointF(s * 0.22, s * 0.54),
+                    QtCore.QPointF(s * 0.43, s * 0.74),
+                    QtCore.QPointF(s * 0.78, s * 0.28)])
+    p.end()
+    return pm
+
+
+def _checkmark_png(color: str = "#FFFFFF") -> str:
+    """Cache a 2× crisp checkmark PNG for QSS ``QCheckBox::indicator:checked``."""
+    try:
+        os.makedirs(_CHEVRON_DIR, exist_ok=True)
+        path = os.path.join(_CHEVRON_DIR, f"checkmark_{color.lstrip('#')}.png")
+        if not os.path.exists(path):
+            pm = _paint_checkmark(color, 24)
+            pm.save(path, "PNG")
+        return path.replace(os.sep, "/")
+    except Exception:                             # noqa: BLE001 — styling must never be fatal
+        return ""
+
+
+def _dropdown_qss(arrow: str, arrow_muted: str, checkmark: str = "", t: dict | None = None) -> str:
     """The unified dropdown stylesheet: every native ``QComboBox`` gets the same calm
-    bordered box as the menu-button pill, and both draw the SAME chevron (``arrow``). Built
+    hairline box as the menu-button pill, and both draw the SAME chevron (``arrow``). Built
     per-call because the chevron ``url()`` is palette-dependent. ``arrow_muted`` is the
     disabled tint. Appended after ``_BUTTON_QSS`` so its ``::menu-indicator`` rule overrides
     the pill's earlier one."""
+    t = t or _TOKENS["dark"]
+    check_rule = (
+        f'QCheckBox::indicator:checked, QAbstractItemView::indicator:checked'
+        f' {{ image: url("{checkmark}"); }}\n'
+        if checkmark else ""
+    )
     return f"""
 /* ---- One box, one chevron — unify every dropdown ------------------------------------ */
 QComboBox {{
-    border: 1px solid palette(mid);
-    border-radius: 5px;
-    padding: 4px 24px 4px 10px;           /* match the menu-button pill; right gutter = chevron */
-    background-color: palette(button);
-    color: palette(button-text);
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 6px;
+    padding: 4px 24px 4px 9px;            /* match the menu-button pill; right gutter = chevron */
+    background-color: {t['surface']};
+    color: {t['text']};
 }}
-QComboBox:hover    {{ background-color: palette(midlight); }}
+QComboBox:hover    {{ border-color: {t['text_faint']}; }}
 QComboBox:focus    {{ border: 1px solid {ACCENT}; }}
-QComboBox:disabled {{ color: {MUTED_FG}; border-color: palette(button); }}
+QComboBox:disabled {{ color: {t['text_faint']}; border-color: {t['hairline']}; }}
 /* The drop-down sub-control MUST carry the same fill as the field. Left transparent, Fusion
    repaints the WHOLE combo with a lighter native surface — the "lighter + taller" look that
-   made dropdowns clash with the button pills. Filling it = one flat pill, matching #menuButton. */
+   made dropdowns clash with the button pills. Filling it = one flat pill. */
 QComboBox::drop-down {{
     subcontrol-origin: padding;
     subcontrol-position: center right;
     width: 22px;
     border: none;
-    background-color: palette(button);
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
+    background-color: {t['surface']};
 }}
-QComboBox:hover::drop-down {{ background-color: palette(midlight); }}
-QComboBox::down-arrow {{ image: url("{arrow}"); width: 11px; height: 11px; }}
+QComboBox::down-arrow {{ image: url("{arrow}"); width: 10px; height: 10px; }}
 QComboBox::down-arrow:disabled {{ image: url("{arrow_muted}"); }}
 
-/* Editable / type-to-filter combos read as a TEXT INPUT, not a button: lighter base
-   background (scoped via objectName "filterCombo"; set by make_filter_combo). */
+/* Editable / type-to-filter combos read as a TEXT INPUT (objectName "filterCombo"). */
 QComboBox#filterCombo,
-QComboBox#filterCombo::drop-down       {{ background-color: palette(base); }}
-QComboBox#filterCombo:hover,
-QComboBox#filterCombo:hover::drop-down {{ background-color: palette(base); }}
+QComboBox#filterCombo::drop-down       {{ background-color: {t['surface']}; }}
 QComboBox#filterCombo:focus            {{ border: 1px solid {ACCENT}; }}
 
-/* Popup list under any combo — match the table selection colours, calm frame. */
+/* Popup list under any combo — calm frame, neutral hover. */
 QComboBox QAbstractItemView {{
-    border: 1px solid palette(mid);
-    background-color: palette(base);
-    selection-background-color: palette(highlight);
-    selection-color: palette(highlighted-text);
+    border: 1px solid {t['hairline_strong']};
+    border-radius: 6px;
+    padding: 2px;
+    background-color: {t['raised']};
+    selection-background-color: {t['hover']};
+    selection-color: {t['text']};
     outline: none;
 }}
 
 /* The menu-button pill draws the SAME chevron (overrides the killed native indicator). */
 QToolButton#menuButton::menu-indicator {{
     image: url("{arrow}");
-    width: 11px; height: 11px;
+    width: 10px; height: 10px;
     subcontrol-origin: padding;
     subcontrol-position: center right;
     right: 7px;
 }}
 QToolButton#menuButton::menu-indicator:disabled {{ image: url("{arrow_muted}"); }}
-"""
+/* Plain popup tool-buttons (ghost) hide the native arrow; the chevron icon is enough. */
+QToolButton::menu-indicator {{ image: none; width: 0px; }}
+QToolButton#menuButton::menu-indicator {{ image: url("{arrow}"); width: 10px; }}
+{check_rule}"""
+
+
+# Plot foreground used by the previous apply_theme — lets retheme_open_plots recolour only
+# the axes / legends / titles that were still on the OLD default (never a custom pen).
+_PREV_PLOT_FG: list = []
 
 
 def apply_theme(app):
     """Make the whole app honour the active light/dark palette consistently.
 
-    Two native-style quirks break dark mode otherwise: item-view headers paint light
-    (fixed via ``_THEME_QSS``), and pyqtgraph defaults to a hard black plot background
-    with light axes — fine in dark mode but wrong in light mode. Both are now driven
-    off the application palette, so the app looks right in either system theme. Must be
-    called *before* any plot widget is built (pyqtgraph reads these at construction).
+    Builds the token-driven QSS for the active appearance, and points pyqtgraph's default
+    background/foreground at the canvas + axis-ink tokens (pyqtgraph reads these at
+    construction; :func:`retheme_open_plots` pushes them onto already-built plots).
 
     The dropdown QSS (:func:`_dropdown_qss`) is assembled per-call because its chevron
-    ``url()`` is tinted to the live palette's button-text colour — so a Light/Dark toggle
-    re-tints every combo + menu-button arrow.
+    ``url()`` is tinted to the live ink colour — so a Light/Dark toggle re-tints every
+    combo + menu-button arrow.
 
     Idempotent: the app stylesheet is *set* (not appended) so repeated calls — e.g. a
     live Appearance toggle via :func:`set_theme` — don't stack duplicate QSS."""
-    pal = app.palette()
-    arrow = _chevron_png(pal.color(QtGui.QPalette.ButtonText).name())
-    arrow_muted = _chevron_png(MUTED_FG)
-    app.setStyleSheet(_THEME_QSS + _BUTTON_QSS + _dropdown_qss(arrow, arrow_muted))
-    pg.setConfigOption("background", pal.color(QtGui.QPalette.Base))
-    pg.setConfigOption("foreground", pal.color(QtGui.QPalette.Text))
+    t = theme_tokens()
+    arrow = _chevron_png(t["text_muted"])
+    arrow_muted = _chevron_png(t["text_faint"])
+    check = _checkmark_png("#FFFFFF")
+    app.setStyleSheet(_theme_qss(t) + _button_qss(t) + _dropdown_qss(arrow, arrow_muted, check, t))
+    try:
+        _PREV_PLOT_FG[:] = [QtGui.QColor(pg.getConfigOption("foreground")).name()]
+    except Exception:                             # noqa: BLE001 — first call / odd config value
+        _PREV_PLOT_FG[:] = []
+    pg.setConfigOption("background", QtGui.QColor(t["canvas"]))
+    pg.setConfigOption("foreground", QtGui.QColor(t["plot_fg"]))
 
 
 # --------------------------------------------------------------------------- #
 # Light / Dark appearance
 # --------------------------------------------------------------------------- #
-# Two hand-tuned themes, nothing else. "System" was dropped: on Windows it resolved to a
-# washed-out light look and meant the two themes never shared an identity (Fusion's blue
-# highlight in light, our green in dark). Both modes now use the Fusion *style* with an
-# explicit palette — the only combination where palette overrides reliably stick across
-# platforms — and both take the green :data:`ACCENT` as their Highlight so a selection
-# looks the same in either. :func:`apply_theme` then derives the QSS + the pyqtgraph plot
-# background/foreground from whichever palette is active. ``DEFAULT_THEME`` is what a fresh
-# install (and a migrated legacy "system" pref) lands on.
+# Two hand-tuned themes, nothing else. Both modes use the Fusion *style* with an explicit
+# palette — the only combination where palette overrides reliably stick across platforms —
+# and both take the green :data:`ACCENT` as their Highlight so a selection looks the same in
+# either. The palettes are derived from the same :data:`_TOKENS` the QSS uses, so widgets
+# that paint from the palette (and the QSS ``palette(...)`` references left in feature
+# modules) match the stylesheet exactly. ``DEFAULT_THEME`` is what a fresh install (and a
+# migrated legacy "system" pref) lands on.
 THEME_MODES = ("light", "dark")          # values persisted under the "theme" pref
 DEFAULT_THEME = "dark"                    # dark-first app (tissue canvases are dark either way)
 
 
-def _dark_palette():
-    """The dark theme — a cool charcoal that pairs with the cool-slate light theme.
-
-    ``Base`` is the pyqtgraph plot background (and panel/input fill); ``Highlight`` is the
-    shared green :data:`ACCENT`; ``Mid`` is the border colour the header/table QSS reads."""
+def _palette_from_tokens(t: dict, *, disabled: QtGui.QColor, dark_role: QtGui.QColor,
+                         midlight: QtGui.QColor) -> QtGui.QPalette:
     c = QtGui.QColor
-    text, bright, disabled = c(221, 225, 230), c(255, 255, 255), c(122, 128, 136)
-    hl = QtGui.QColor(ACCENT)
+    text = c(t["text"])
+    hl = c(ACCENT)
     p = QtGui.QPalette()
-    p.setColor(QtGui.QPalette.Window, c(29, 32, 36))
+    p.setColor(QtGui.QPalette.Window, c(t["window"]))
     p.setColor(QtGui.QPalette.WindowText, text)
-    p.setColor(QtGui.QPalette.Base, c(21, 23, 26))            # ← pyqtgraph plot background
-    p.setColor(QtGui.QPalette.AlternateBase, c(35, 38, 43))
-    p.setColor(QtGui.QPalette.ToolTipBase, c(42, 46, 52))
+    p.setColor(QtGui.QPalette.Base, c(t["surface"]))           # inputs / lists / tables
+    p.setColor(QtGui.QPalette.AlternateBase, c(t["alt_row"]))
+    p.setColor(QtGui.QPalette.ToolTipBase, c(t["raised"]))
     p.setColor(QtGui.QPalette.ToolTipText, text)
     p.setColor(QtGui.QPalette.Text, text)
-    p.setColor(QtGui.QPalette.Button, c(42, 46, 52))
+    p.setColor(QtGui.QPalette.Button, c(t["raised"] if t is _TOKENS["dark"] else t["surface"]))
     p.setColor(QtGui.QPalette.ButtonText, text)
-    p.setColor(QtGui.QPalette.BrightText, bright)
-    p.setColor(QtGui.QPalette.Link, hl)
-    p.setColor(QtGui.QPalette.Highlight, hl)
-    p.setColor(QtGui.QPalette.HighlightedText, bright)
-    p.setColor(QtGui.QPalette.PlaceholderText, c(167, 171, 176))   # muted text (MUTED_QSS) + input placeholders — ~7:1 on Window
-    p.setColor(QtGui.QPalette.Dark, c(18, 19, 22))
-    p.setColor(QtGui.QPalette.Mid, c(59, 64, 71))             # ← border colour (headers/tables)
-    p.setColor(QtGui.QPalette.Midlight, c(51, 56, 63))        # ← hover fill (menu/tool buttons)
-    for role in (QtGui.QPalette.WindowText, QtGui.QPalette.Text, QtGui.QPalette.ButtonText):
-        p.setColor(QtGui.QPalette.Disabled, role, disabled)
-    return p
-
-
-def _light_palette():
-    """The light theme — cool blue-grey "slate" surfaces with the shared green accent.
-
-    A modern-dashboard look (not Fusion's flat grey) that pairs naturally with the cool
-    charcoal dark theme. Ink is a dark slate rather than pure black so it reads softer on
-    the near-white panels; ``Highlight`` is the green :data:`ACCENT`, same as dark mode."""
-    c = QtGui.QColor
-    ink, disabled = c(27, 37, 48), c(150, 159, 172)
-    hl = QtGui.QColor(ACCENT)
-    p = QtGui.QPalette()
-    p.setColor(QtGui.QPalette.Window, c(235, 238, 243))       # cool-slate app background
-    p.setColor(QtGui.QPalette.WindowText, ink)
-    p.setColor(QtGui.QPalette.Base, c(248, 250, 252))         # ← panels / inputs / list rows
-    p.setColor(QtGui.QPalette.AlternateBase, c(228, 232, 238))
-    p.setColor(QtGui.QPalette.ToolTipBase, c(252, 253, 254))
-    p.setColor(QtGui.QPalette.ToolTipText, ink)
-    p.setColor(QtGui.QPalette.Text, ink)
-    p.setColor(QtGui.QPalette.Button, c(244, 247, 250))
-    p.setColor(QtGui.QPalette.ButtonText, ink)
     p.setColor(QtGui.QPalette.BrightText, c(255, 255, 255))
     p.setColor(QtGui.QPalette.Link, hl)
     p.setColor(QtGui.QPalette.Highlight, hl)
     p.setColor(QtGui.QPalette.HighlightedText, c(255, 255, 255))
-    p.setColor(QtGui.QPalette.PlaceholderText, c(84, 92, 102))     # muted text (MUTED_QSS) + input placeholders — ~5.8:1 on Window (was ~2.4:1)
-    p.setColor(QtGui.QPalette.Light, c(255, 255, 255))
-    p.setColor(QtGui.QPalette.Dark, c(194, 201, 210))
-    p.setColor(QtGui.QPalette.Mid, c(207, 214, 223))          # ← border colour (headers/tables)
-    p.setColor(QtGui.QPalette.Midlight, c(227, 232, 239))     # ← hover fill (menu/tool buttons)
+    p.setColor(QtGui.QPalette.PlaceholderText, c(t["text_muted"]))   # muted text (MUTED_QSS)
+    p.setColor(QtGui.QPalette.Light, c(t["raised"]))
+    p.setColor(QtGui.QPalette.Dark, dark_role)
+    p.setColor(QtGui.QPalette.Mid, c(t["hairline_strong"]))    # ← hairline border colour
+    p.setColor(QtGui.QPalette.Midlight, midlight)              # ← hover fill
     for role in (QtGui.QPalette.WindowText, QtGui.QPalette.Text, QtGui.QPalette.ButtonText):
         p.setColor(QtGui.QPalette.Disabled, role, disabled)
     return p
+
+
+def _dark_palette():
+    """The dark theme — a deep obsidian canvas with layered graphite surfaces.
+
+    ``Base`` is the panel/input fill; ``Highlight`` is the shared green :data:`ACCENT`;
+    ``Mid`` is the hairline border colour the remaining ``palette(mid)`` QSS reads."""
+    c = QtGui.QColor
+    return _palette_from_tokens(_TOKENS["dark"], disabled=c(112, 118, 128),
+                                dark_role=c(9, 10, 13), midlight=c(32, 36, 45))
+
+
+def _light_palette():
+    """The light theme — crisp paper-white surfaces on a cool off-white window, slate ink,
+    and the same green accent as dark mode."""
+    c = QtGui.QColor
+    return _palette_from_tokens(_TOKENS["light"], disabled=c(150, 156, 166),
+                                dark_role=c(196, 201, 209), midlight=c(236, 238, 242))
+
+
+class _StudioStyle(QtWidgets.QProxyStyle):
+    """Fusion proxy style that suppresses persistent mnemonic underlines (``&File``) so
+    top-bar menus and buttons read cleanly while keeping Alt-key shortcuts intact."""
+
+    def __init__(self):
+        super().__init__("Fusion")
+
+    def styleHint(self, hint, option=None, widget=None, returnData=None):  # noqa: N802 (Qt API)
+        if hint == QtWidgets.QStyle.StyleHint.SH_UnderlineShortcut:
+            return 0
+        return super().styleHint(hint, option, widget, returnData)
 
 
 def set_theme(app, mode):
@@ -516,12 +1174,18 @@ def set_theme(app, mode):
     share the green :data:`ACCENT` as Highlight. :func:`apply_theme` then derives the QSS
     and the pyqtgraph plot background/foreground from the active palette. Call
     :func:`retheme_open_plots` afterwards for a *live* switch — already-built plot widgets
-    cache their background otherwise."""
+    cache their colours otherwise. Already-built buttons/menus are re-tinted here (their
+    icons are re-resolved against the new ink colour)."""
     mode = mode if mode in THEME_MODES else DEFAULT_THEME
-    app.setStyle("Fusion")                        # palette overrides only stick under Fusion
+    app.setStyle(_StudioStyle())                  # Fusion + no persistent mnemonic underlines
     app.setPalette(_dark_palette() if mode == "dark" else _light_palette())
     apply_theme(app)
-    icons.on_theme_changed()         # drop cached icons so they recolour to the new palette
+    icons.on_theme_changed()         # drop cached glyphs; _ThemedIconEngine re-tints on paint
+    for w in app.topLevelWidgets():
+        try:
+            w.update()
+        except Exception:            # noqa: BLE001 — cosmetic, never fatal
+            pass
 
 
 def dark_image_view(view):
@@ -542,47 +1206,289 @@ def dark_image_view(view):
     return view
 
 
+def _retint_plot_items(scene, old_fg: str | None, ion_canvas: bool):
+    """Recolour the axes, legend labels and title labels of one pyqtgraph scene to the new
+    default foreground — but only items still on the OLD default (or on pyqtgraph's
+    implicit default), so a deliberately-coloured axis/legend is never clobbered."""
+    new_fg = QtGui.QColor(pg.getConfigOption("foreground"))
+
+    def _was_default(col) -> bool:
+        if col is None:
+            return True
+        name = QtGui.QColor(col).name()
+        return old_fg is None or name == old_fg
+
+    for item in list(scene.items()):
+        try:
+            if isinstance(item, pg.AxisItem):
+                if ion_canvas:
+                    continue                      # axes on a black canvas stay light
+                pen = getattr(item, "_pen", None)
+                if pen is None or _was_default(pen.color()):
+                    item.setPen()
+                tpen = getattr(item, "_textPen", None)
+                if tpen is None or _was_default(tpen.color()):
+                    item.setTextPen()
+                item.picture = None
+                item.update()
+            elif isinstance(item, pg.LegendItem):
+                if ion_canvas:
+                    continue
+                cur = item.opts.get("labelTextColor")
+                if cur is None or _was_default(cur):
+                    item.setLabelTextColor(new_fg)
+                    for _sample, lbl in list(getattr(item, "items", [])):
+                        lbl.setText(lbl.text, color=new_fg.name())
+            elif isinstance(item, pg.LabelItem) and not ion_canvas:
+                col = item.opts.get("color")
+                if col is None or _was_default(col) or QtGui.QColor(col).name() == new_fg.name():
+                    item.setText(item.text, color=new_fg.name())
+            elif getattr(item, "_smile_base_trace", False) and not ion_canvas:
+                item.setPen(pg.mkPen(theme_tokens()["trace_blue"], width=1.15))
+        except Exception:                         # noqa: BLE001 — cosmetic, never fatal
+            continue
+
+
 def retheme_open_plots(app):
-    """Push the active palette's background onto already-constructed pyqtgraph views.
+    """Push the active theme onto already-constructed pyqtgraph views.
 
     ``pg.setConfigOption`` only affects views built *after* it, so a live Appearance toggle
-    must repaint the open ones explicitly. Tissue-image canvases tagged by
-    :func:`dark_image_view` are kept on the fixed dark :data:`ION_CANVAS_BG` instead of the
-    palette background — they read against black in either theme."""
-    bg = app.palette().color(QtGui.QPalette.Base)
+    must repaint the open ones explicitly: the plot background AND the axis lines, tick
+    labels, axis titles, legend text and plot titles (otherwise light mode shows pale-grey
+    axes on white). Tissue-image canvases tagged by :func:`dark_image_view` are kept on the
+    fixed dark :data:`ION_CANVAS_BG` — they read against black in either theme."""
+    bg = QtGui.QColor(pg.getConfigOption("background"))
+    old_fg = _PREV_PLOT_FG[0] if _PREV_PLOT_FG else None
     for w in app.allWidgets():
         if isinstance(w, pg.GraphicsView):
+            ion = bool(w.property("ionCanvas"))
             try:
-                w.setBackground(ION_CANVAS_BG if w.property("ionCanvas") else bg)
+                w.setBackground(ION_CANVAS_BG if ion else bg)
             except Exception:                     # noqa: BLE001 — cosmetic, never fatal
                 pass
+            scene = w.scene() if callable(getattr(w, "scene", None)) else None
+            if scene is not None:
+                _retint_plot_items(scene, old_fg, ion)
+
+
+# --------------------------------------------------------------------------- #
+# Floating toast notifications
+# --------------------------------------------------------------------------- #
+_TOAST_LEVEL_COLORS = {
+    "info": ACCENT,
+    "success": ACCENT,
+    "warning": HILITE,
+    "error": DANGER,
+}
+
+
+class _ToastOverlay(QtWidgets.QFrame):
+    """Non-blocking rounded floating pill anchored near the bottom-right of ``parent``.
+
+    Owned by ``parent`` (never steals focus or blocks pointer events) and automatically
+    fades out after ``duration_ms``. Safe in offscreen/headless Qt environments.
+    """
+
+    def __init__(self, parent, text: str, *, level: str = "info", duration_ms: int = 2600):
+        flags = (QtCore.Qt.WindowType.Widget if isinstance(parent, QtWidgets.QWidget)
+                 else QtCore.Qt.WindowType.ToolTip | QtCore.Qt.WindowType.FramelessWindowHint)
+        super().__init__(parent if isinstance(parent, QtWidgets.QWidget) else None, flags)
+        self.setObjectName("toastNotification")
+        self.level = level if level in _TOAST_LEVEL_COLORS else "info"
+        self._text = str(text)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        accent = _TOAST_LEVEL_COLORS[self.level]
+        self.setStyleSheet(
+            "#toastNotification {"
+            "  background-color: palette(tooltip-base);"
+            "  color: palette(tooltip-text);"
+            "  border: 1px solid palette(mid);"
+            "  border-radius: 10px;"
+            "}"
+        )
+
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 14, 8)
+        lay.setSpacing(8)
+
+        dot = QtWidgets.QFrame(self)
+        dot.setFixedSize(8, 8)
+        dot.setStyleSheet(f"background-color: {accent}; border: none; border-radius: 4px;")
+        lay.addWidget(dot)
+
+        self._label = QtWidgets.QLabel(self._text, self)
+        self._label.setStyleSheet("color: palette(tooltip-text); background: transparent; border: none;")
+        lay.addWidget(self._label)
+
+        self._opacity = QtWidgets.QGraphicsOpacityEffect(self)
+        self._opacity.setOpacity(1.0)
+        self.setGraphicsEffect(self._opacity)
+
+        self._anim = QtCore.QPropertyAnimation(self._opacity, b"opacity", self)
+        self._anim.setDuration(220)
+        self._anim.setStartValue(1.0)
+        self._anim.setEndValue(0.0)
+        self._anim.setEasingCurve(QtCore.QEasingCurve.Type.OutCubic)
+        self._anim.finished.connect(self._finish)
+
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._begin_fade)
+
+        self.adjustSize()
+        self._reposition()
+        self.show()
+        self.raise_()
+        if duration_ms > 0:
+            self._timer.start(int(duration_ms))
+
+    def text(self) -> str:
+        return self._text
+
+    def _reposition(self):
+        par = self.parentWidget()
+        if par is None:
+            return
+        margin_x = 16
+        margin_y = 16
+        if isinstance(par, QtWidgets.QMainWindow):
+            sb = par.statusBar()
+            if sb is not None and sb.isVisible():
+                margin_y += sb.height()
+        x = max(margin_x, par.width() - self.width() - margin_x)
+        y = max(margin_y, par.height() - self.height() - margin_y)
+        self.move(x, y)
+
+    def _begin_fade(self):
+        if self._anim.state() != QtCore.QAbstractAnimation.State.Running:
+            self._anim.start()
+
+    def dismiss(self):
+        self._timer.stop()
+        self._anim.stop()
+        self._finish()
+
+    def _finish(self):
+        self.hide()
+        self.deleteLater()
+
+
+def show_toast(parent, text: str, *, level: str = "info", duration_ms: int = 2600):
+    """Display a calm, non-blocking floating toast pill near the bottom-right of ``parent``.
+
+    ``level`` may be ``"info"``, ``"success"``, ``"warning"``, or ``"error"``. Any prior
+    active toast on ``parent`` is dismissed cleanly so messages never overlap. Returns the
+    toast widget (or ``None`` if no ``QApplication`` is active).
+    """
+    if QtWidgets.QApplication.instance() is None:
+        return None
+    if isinstance(parent, QtWidgets.QWidget):
+        prev = getattr(parent, "_smile_active_toast", None)
+        if prev is not None:
+            guarded(prev.dismiss)
+    toast = _ToastOverlay(parent, text, level=level, duration_ms=duration_ms)
+    if isinstance(parent, QtWidgets.QWidget):
+        parent._smile_active_toast = toast
+    return toast
+
+
+def _rel_lum(c: QtGui.QColor) -> float:
+    def _ch(v: float) -> float:
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    return 0.2126 * _ch(c.redF()) + 0.7152 * _ch(c.greenF()) + 0.0722 * _ch(c.blueF())
+
+
+def _theme_safe_eye_color(color, visible: bool) -> QtGui.QColor:
+    """Resolve an eye glyph colour that stays legible in BOTH Dark and Light modes.
+
+    Dark-mode categorical pastels (#8DE5A1, #A1C9F4, #FF9F9B…) fall below 3:1 on white in
+    Light mode; when Light theme is active we preserve hue & saturation while darkening
+    lightness until contrast against #FFFFFF clears >= 4.6:1 (WCAG AA)."""
+    t = theme_tokens()
+    if not visible:
+        return QtGui.QColor(t["text_muted"])
+    col = QtGui.QColor(color or t["text_muted"])
+    if not col.isValid():
+        col = QtGui.QColor(t["text_muted"])
+    if t["mode"] == "light":
+        h, sat, lit, alpha = col.getHslF()
+        # Preserve hue; nudge saturation slightly up so darkened hues stay vivid
+        sat = min(1.0, sat * 1.15) if sat > 0.05 else sat
+        for _ in range(18):
+            if (1.0 + 0.05) / (_rel_lum(col) + 0.05) >= 4.6:
+                break
+            lit = max(0.14, lit * 0.84)
+            col = QtGui.QColor.fromHslF(max(0.0, h), sat, lit, alpha)
+    return col
+
+
+class _EyeIconEngine(QtGui.QIconEngine):
+    """Dynamic HiDPI QIconEngine for visibility eye glyphs — re-tints automatically on
+    live Light ↔ Dark toggle so feature-table & region-list eyes always clear WCAG AA."""
+
+    def __init__(self, color, visible: bool = True, size: int = 16):
+        super().__init__()
+        self._color = color
+        self._visible = bool(visible)
+        self._size = int(size)
+
+    def clone(self) -> "_EyeIconEngine":
+        return _EyeIconEngine(self._color, self._visible, self._size)
+
+    def _draw(self, p: QtGui.QPainter, rect: QtCore.QRectF) -> None:
+        side = min(rect.width(), rect.height())
+        if side <= 0:
+            return
+        ox = rect.left() + (rect.width() - side) / 2.0
+        oy = rect.top() + (rect.height() - side) / 2.0
+        p.save()
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        col = _theme_safe_eye_color(self._color, self._visible)
+        pen = QtGui.QPen(col)
+        pen.setWidthF(max(1.2, side * 0.085))
+        p.setPen(pen)
+        p.setBrush(QtCore.Qt.NoBrush)
+        arc_r = QtCore.QRectF(ox + side * 0.12, oy + side * 0.30, side * 0.76, side * 0.40)
+        p.drawArc(arc_r, 0, 180 * 16)
+        p.drawArc(arc_r, 180 * 16, 180 * 16)
+        if self._visible:
+            p.setBrush(col)
+            p.drawEllipse(QtCore.QPointF(ox + side / 2.0, oy + side / 2.0),
+                          side * 0.14, side * 0.14)
+        else:
+            slash = QtGui.QPen(col)
+            slash.setWidthF(max(1.4, side * 0.105))
+            p.setPen(slash)
+            p.drawLine(QtCore.QPointF(ox + side * 0.14, oy + side * 0.86),
+                       QtCore.QPointF(ox + side * 0.86, oy + side * 0.14))
+        p.restore()
+
+    def paint(self, painter: QtGui.QPainter, rect: QtCore.QRect,
+              mode: QtGui.QIcon.Mode, state: QtGui.QIcon.State) -> None:
+        if rect.isEmpty() or rect.width() <= 0 or rect.height() <= 0:
+            return
+        self._draw(painter, QtCore.QRectF(rect))
+
+    def pixmap(self, size: QtCore.QSize, mode: QtGui.QIcon.Mode,
+               state: QtGui.QIcon.State) -> QtGui.QPixmap:
+        w, h = size.width(), size.height()
+        if w <= 0 or h <= 0:
+            return QtGui.QPixmap()
+        pm = QtGui.QPixmap(w, h)
+        pm.fill(QtCore.Qt.transparent)
+        p = QtGui.QPainter(pm)
+        self._draw(p, QtCore.QRectF(0, 0, w, h))
+        p.end()
+        return pm
 
 
 def eye_icon(color=MUTED_FG, visible=True, size=16):
     """A small drawn eye glyph (no emoji): an open eye (optionally tinted ``color``)
-    when ``visible``, or a greyed eye with a diagonal slash when hidden."""
-    pm = QtGui.QPixmap(size, size)
-    pm.fill(QtCore.Qt.transparent)
-    p = QtGui.QPainter(pm)
-    p.setRenderHint(QtGui.QPainter.Antialiasing)
-    col = QtGui.QColor(color if visible else MUTED_FG)
-    pen = QtGui.QPen(col)
-    pen.setWidthF(1.3)
-    p.setPen(pen)
-    p.setBrush(QtCore.Qt.NoBrush)
-    rect = QtCore.QRectF(2.0, size * 0.30, size - 4.0, size * 0.40)
-    p.drawArc(rect, 0, 180 * 16)              # upper lid
-    p.drawArc(rect, 180 * 16, 180 * 16)       # lower lid  → almond outline
-    if visible:
-        p.setBrush(col)
-        p.drawEllipse(QtCore.QPointF(size / 2.0, size / 2.0), size * 0.13, size * 0.13)
-    else:
-        slash = QtGui.QPen(QtGui.QColor(MUTED_FG))
-        slash.setWidthF(1.7)
-        p.setPen(slash)
-        p.drawLine(QtCore.QPointF(2.0, size - 2.0), QtCore.QPointF(size - 2.0, 2.0))
-    p.end()
-    return QtGui.QIcon(pm)
+    when ``visible``, or a muted slashed eye when hidden. Dynamically re-tints on
+    Light ↔ Dark switch so light-mode eyes clear WCAG AA contrast on white."""
+    return QtGui.QIcon(_EyeIconEngine(color, visible, size))
 
 
 _COLORMAP_CACHE: dict = {}
@@ -611,6 +1517,41 @@ def colormap(name):
         result = pg.colormap.get("CET-L9")
     _COLORMAP_CACHE[name] = result
     return result
+
+
+_COLORMAP_SWATCH_CACHE: dict[tuple[str, int, int, int], QtGui.QIcon] = {}
+
+
+def colormap_swatch_icon(name: str, width: int = 34, height: int = 12, radius: int = 3) -> QtGui.QIcon:
+    """Render a crisp rounded horizontal gradient swatch QIcon for a named colormap."""
+    key = (str(name).lower(), int(width), int(height), int(radius))
+    hit = _COLORMAP_SWATCH_CACHE.get(key)
+    if hit is not None:
+        return hit
+    w, h = max(8, int(width)), max(6, int(height))
+    dpr = 2
+    pw, ph = w * dpr, h * dpr
+    cm = colormap(name)
+    lut = cm.getLookupTable(nPts=pw, alpha=False)
+    img = QtGui.QImage(pw, ph, QtGui.QImage.Format_ARGB32_Premultiplied)
+    img.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(img)
+    p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+    path = QtGui.QPainterPath()
+    path.addRoundedRect(QtCore.QRectF(0.5, 0.5, pw - 1.0, ph - 1.0), radius * dpr, radius * dpr)
+    p.setClipPath(path)
+    for x in range(pw):
+        r, g, b_val = int(lut[x][0]), int(lut[x][1]), int(lut[x][2])
+        p.fillRect(x, 0, 1, ph, QtGui.QColor(r, g, b_val))
+    p.setClipping(False)
+    p.setPen(QtGui.QPen(QtGui.QColor(128, 128, 128, 110), 1.0))
+    p.drawPath(path)
+    p.end()
+    pm = QtGui.QPixmap.fromImage(img)
+    pm.setDevicePixelRatio(dpr)
+    ico = QtGui.QIcon(pm)
+    _COLORMAP_SWATCH_CACHE[key] = ico
+    return ico
 
 class SpectrumViewBox(pg.ViewBox):
     """ViewBox for spectrum plots whose rubber-band box zooms the m/z (X) axis ONLY.
@@ -772,17 +1713,27 @@ class FlowLayout(QtWidgets.QLayout):
         eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
         x, y, line_h = eff.x(), eff.y(), 0
         sp = self.spacing()
+        row = []
+
+        def _flush_row():
+            if not test_only:
+                for it, ix, iw, ih in row:
+                    iy = y + (line_h - ih) // 2           # vertically center every control in its row
+                    it.setGeometry(QtCore.QRect(QtCore.QPoint(ix, iy), QtCore.QSize(iw, ih)))
+
         for item in self._items:
             if item.isEmpty():        # skip hidden widgets so they reserve no row space
                 continue
             w, h = item.sizeHint().width(), item.sizeHint().height()
             if x + w > eff.right() and line_h > 0:        # wrap to next row
+                _flush_row()
+                row.clear()
                 x, y = eff.x(), y + line_h + sp
                 line_h = 0
-            if not test_only:
-                item.setGeometry(QtCore.QRect(QtCore.QPoint(x, y), QtCore.QSize(w, h)))
+            row.append((item, x, w, h))
             x += w + sp
             line_h = max(line_h, h)
+        _flush_row()
         return y + line_h - rect.y() + m.bottom()
 
 
@@ -2289,7 +3240,13 @@ class _TablePlaceholder(QtCore.QObject):
     def sync(self, *_):
         try:
             self.lbl.setGeometry(self.table.viewport().rect())
-            vis = self.table.rowCount() == 0
+            t = self.table
+            if hasattr(t, "rowCount"):
+                n = t.rowCount()
+            else:
+                m = t.model()
+                n = m.rowCount() if m is not None else 0
+            vis = n == 0
             self.lbl.setVisible(vis)
             if vis:
                 self.lbl.raise_()
@@ -2378,20 +3335,22 @@ class RangeSlider(QtWidgets.QWidget):
         self.valueChanged.emit(self._lo, self._hi)
 
     def paintEvent(self, ev):
+        t = theme_tokens()
         p = QtGui.QPainter(self)
-        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         cy = self.height() / 2.0
         x0, x1 = self._track()
         p.setPen(QtCore.Qt.NoPen)
-        p.setBrush(QtGui.QColor(128, 128, 128, 90))                  # groove
-        p.drawRoundedRect(QtCore.QRectF(x0, cy - 3, x1 - x0, 6), 3, 3)
+        p.setBrush(QtGui.QColor(t["hairline_strong"]))               # slim 4px groove
+        p.drawRoundedRect(QtCore.QRectF(x0, cy - 2.0, x1 - x0, 4.0), 2.0, 2.0)
         xlo, xhi = self._val_to_x(self._lo), self._val_to_x(self._hi)
-        p.setBrush(QtGui.QColor(*hex_to_rgba(ACCENT, 210)))          # selected span
-        p.drawRoundedRect(QtCore.QRectF(xlo, cy - 3, xhi - xlo, 6), 3, 3)
-        p.setBrush(QtGui.QColor("#e6e6e6"))                          # handles
-        p.setPen(QtGui.QPen(QtGui.QColor("#202020"), 1))
+        p.setBrush(QtGui.QColor(ACCENT))                             # emerald active span
+        p.drawRoundedRect(QtCore.QRectF(xlo, cy - 2.0, max(0.0, xhi - xlo), 4.0), 2.0, 2.0)
+        p.setBrush(QtGui.QColor(t["handle"]))                        # token handle + accent ring
+        p.setPen(QtGui.QPen(QtGui.QColor(ACCENT), 1.8))
+        r = max(5.0, float(self._r) - 0.5)
         for xv in (xlo, xhi):
-            p.drawEllipse(QtCore.QPointF(xv, cy), self._r, self._r)
+            p.drawEllipse(QtCore.QPointF(xv, cy), r, r)
         p.end()
 
 
@@ -2410,16 +3369,17 @@ class RangeSliderField(QtWidgets.QWidget):
         self.lo_spin = NoScrollDoubleSpinBox()
         self.hi_spin = NoScrollDoubleSpinBox()
         for s in (self.lo_spin, self.hi_spin):
+            s.setObjectName("rangeSpin")
             s.setRange(0.0, 100.0)
             s.setDecimals(0)
             s.setSuffix(" %")
             s.setKeyboardTracking(False)      # commit on Enter / focus-out, not each keystroke
-            s.setFixedWidth(58)
+            s.setFixedWidth(82)
         self.lo_spin.setValue(float(lo))
         self.hi_spin.setValue(float(hi))
         lay = QtWidgets.QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(6)
+        lay.setSpacing(4)
         lay.addWidget(self.slider, 1)
         lay.addWidget(self.lo_spin)
         lay.addWidget(QtWidgets.QLabel("–"))

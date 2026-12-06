@@ -106,3 +106,90 @@ def test_build_session_keeps_a_region_without_a_color():
     data = session.build_session(source="/x/s.imzML", settings={}, peaks=[],
                                  named_regions=[{"name": "Region 1", "mask": [0, 1]}])
     assert data["named_regions"][0]["color"] == "#888888"
+
+
+def test_session_masks_sidecar_roundtrip_and_legacy_compat(tmp_path):
+    """Region masks and segmentation labels offload to a compressed .masks.npz sidecar
+    and round-trip to the exact same Python dict/list structure, while legacy inline
+    JSON sessions load unchanged."""
+    n = 1000
+    mask_a = np.zeros(n, dtype=bool); mask_a[:400] = True
+    mask_b = np.zeros(n, dtype=bool); mask_b[500:800] = True
+    labels = np.arange(n) % 4
+    data = session.build_session(
+        source="/x/slide.imzML", settings={"ppm": 10.0}, peaks=[{"mz": 885.55}],
+        labels=labels, n_clusters=4, region_a=mask_a, region_b=mask_b,
+        named_regions=[
+            {"name": "ROI 1", "color": "#ff0000", "mask": mask_a},
+            {"name": "ROI 2", "color": "#00ff00", "mask": mask_b},
+        ],
+        n_pixels=n,
+    )
+    p = str(tmp_path / "slide.json")
+    session.save_session(p, data)
+    # Sidecar exists, JSON is compact (masks not inlined), and caller's dict wasn't mutated
+    assert os.path.exists(session.masks_sidecar_path(p))
+    assert isinstance(data["segmentation"]["labels"], list)
+    with open(p, encoding="utf-8") as f:
+        raw = json.load(f)
+    assert raw.get("_masks_sidecar") is True
+    assert isinstance(raw["named_regions"][0]["mask"], dict)
+    # Non-empty regions guard works directly on the slim JSON
+    assert len(session.existing_named_regions(p)) == 2
+    # Full load restores exact list[int] masks & labels and strips internal marker
+    back = session.load_session(p)
+    assert "_masks_sidecar" not in back
+    assert back["segmentation"]["labels"] == labels.tolist()
+    assert back["regions"]["A"] == np.flatnonzero(mask_a).tolist()
+    assert back["regions"]["B"] == np.flatnonzero(mask_b).tolist()
+    assert back["named_regions"][0]["mask"] == np.flatnonzero(mask_a).tolist()
+    assert back["named_regions"][1]["mask"] == np.flatnonzero(mask_b).tolist()
+
+    # Legacy inline JSON session (no sidecar) still loads identically
+    legacy_p = str(tmp_path / "legacy.json")
+    with open(legacy_p, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    assert not os.path.exists(session.masks_sidecar_path(legacy_p))
+    back_legacy = session.load_session(legacy_p)
+    assert back_legacy["segmentation"]["labels"] == labels.tolist()
+    assert back_legacy["named_regions"][0]["mask"] == np.flatnonzero(mask_a).tolist()
+
+
+def test_feature_cache_roundtrip_and_staleness(tmp_path):
+    """save_feature_cache / load_feature_cache persist & restore feature matrices with
+    metadata staleness guards."""
+    sp = str(tmp_path / "s.json")
+    mzs = np.array([255.233, 766.5392, 885.5499], dtype=np.float64)
+    mat = np.arange(30, dtype=np.float32).reshape(10, 3)
+    meta = {"fingerprint": "fp1", "tol_ppm": 10.0, "reduce": "sum", "n_pixels": 10}
+    out = session.save_feature_cache(sp, meta, mzs, mat)
+    assert out is not None and os.path.exists(out)
+    got = session.load_feature_cache(sp, expected_meta={"fingerprint": "fp1", "tol_ppm": 10.0})
+    assert got is not None
+    g_mzs, g_mat, g_meta = got
+    assert np.array_equal(g_mzs, mzs)
+    assert np.array_equal(g_mat, mat)
+    assert g_meta == meta
+    # Mismatched expected_meta returns None
+    assert session.load_feature_cache(sp, expected_meta={"fingerprint": "other"}) is None
+    assert session.load_feature_cache(sp, expected_meta={"tol_ppm": 20.0}) is None
+
+
+def test_list_managed_uses_and_invalidates_index_cache(tmp_path, monkeypatch):
+    """list_managed caches summaries in .session_index.json and auto-invalidates on edit."""
+    monkeypatch.setenv("SMILE_MSI_HOME", str(tmp_path))
+    d = session.sessions_dir()
+    _write_session(d, "s1__aaaa1111", "/data/s1.imzML", n_pixels=100)
+    rows1 = session.list_managed()
+    assert len(rows1) == 1 and rows1[0]["n_pixels"] == 100
+    idx_file = os.path.join(d, ".session_index.json")
+    assert os.path.exists(idx_file)
+    # Second call uses cache (doesn't fail even if we verify index is hidden from inventory)
+    rows2 = session.list_managed()
+    assert len(rows2) == 1 and rows2[0]["n_pixels"] == 100
+    inv_names = {r["name"] for r in session.cache_inventory()}
+    assert ".session_index.json" not in inv_names
+    # Modify the session file (size changes) → auto-invalidates index
+    _write_session(d, "s1__aaaa1111", "/data/s1.imzML", n_pixels=99999, regions=3)
+    rows3 = session.list_managed()
+    assert len(rows3) == 1 and rows3[0]["n_pixels"] == 99999

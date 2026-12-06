@@ -239,7 +239,7 @@ def cube_fingerprint(ds) -> str:
 
 
 def open_dataset(source: str, *, session_path: str | None = None, stride: int = 1,
-                 dense: bool = False, progress=None):
+                 dense: bool = False, progress=None, build_cube: bool = True):
     """Open an imzML the way the app does: re-apply the session's preprocessing pipeline
     **before** any pass, then restore the fast m/z cube (and prime statistics) from the
     sidecar saved beside that session when it matches this slide.
@@ -250,11 +250,15 @@ def open_dataset(source: str, *, session_path: str | None = None, stride: int = 
     sidecar is there to avoid. ``dense=True`` additionally pulls the spectra into RAM
     (``to_ram``), which is only worth it for repeated whole-slide passes.
 
+    When ``build_cube=True`` (default) and no cached cube was loaded (and ``dense=False``),
+    builds the fast m/z cube fused with ``prime=True`` in a single pass (streaming straight
+    to the session's ``.cube.zarr`` sidecar when ``session_path`` is known) so downstream
+    headless isotope/annotation passes don't trigger thousands of disk streaming passes.
+
     ``stride`` is the quick-load every-Nth-pixel preview; leave it 1 for real analysis
     (a strided dataset has different pixel indices, so saved region masks will not line up).
     """
-    from . import preprocess
-    from .msi import MSIDataset
+    from .msi import FULL_CUBE_MAX_BINS, MSIDataset
 
     source = str(source)
     ibd = os.path.splitext(source)[0] + ".ibd"
@@ -287,6 +291,22 @@ def open_dataset(source: str, *, session_path: str | None = None, stride: int = 
 
     if dense:
         ds.to_ram(progress=progress)
+        ds.prime(progress=progress)
+        return ds
+
+    if build_cube and ds._cube is None and not getattr(ds.store, "in_memory", False):
+        try:
+            if session_path and int(stride) == 1:
+                ds.build_mz_cube(
+                    max_bins=FULL_CUBE_MAX_BINS,
+                    out_path=session.cube_zarr_path(session_path),
+                    fingerprint=cube_fingerprint(ds),
+                    prime=True, progress=progress)
+            else:
+                ds.build_mz_cube(max_bins=FULL_CUBE_MAX_BINS, prime=True, progress=progress)
+        except Exception:  # noqa: BLE001 — cube build is an optimization; never block open
+            pass
+
     ds.prime(progress=progress)
     return ds
 

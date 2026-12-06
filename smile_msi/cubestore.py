@@ -37,19 +37,36 @@ can hit it concurrently — same contract as the in-RAM CSC path.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
 import shutil
+import threading
 
 import numpy as np
 
+try:
+    from numba import njit as _njit
+    _HAS_NUMBA = True
+except ImportError:  # pragma: no cover - optional acceleration
+    _HAS_NUMBA = False
+
+    def _njit(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
+        return lambda fn: fn
+
 # Bump when the on-disk schema changes incompatibly. The fingerprint guard already
 # rejects a stale cube; this rejects an old *format* even for the same slide.
-FORMAT_VERSION = 1
+# v2 persists ``colmax`` (skyline) at build time for O(1) max_spectrum().
+FORMAT_VERSION = 2
 
 # data/indices chunk length. ~4 MB per float32/int32 chunk: small enough that a
 # typical ion window touches only one or two chunks, large enough to keep the
 # per-read chunk count (and zip central-directory size) low. Tune via profiling.
 _DATA_CHUNK = 1 << 20
+
+# Number of decompressed data/indices chunks retained per CubeStore LRU (~256 MB worst case).
+_CHUNK_CACHE_MAX = 32
 
 # Bin block for the cross-pixel reduces (mean/max spectrum). These read every
 # chunk anyway (they touch all bins), so the block size only bounds the transient
@@ -58,11 +75,47 @@ _BIN_BLOCK = 4096
 
 
 def _blosc():
-    """The shared compressor: zstd-3 + byte-shuffle. zstd-3 is a good
-    speed/ratio default for float32 values + int32 indices; a higher clevel would
-    trade decompress latency (which interactive browsing pays) for marginal size."""
-    from numcodecs import Blosc
+    """The shared compressor: zstd-3 + byte-shuffle with multi-threaded Blosc enabled.
+    zstd-3 is a good speed/ratio default for float32 values + int32 indices; a higher
+    clevel would trade decompress latency (which interactive browsing pays) for marginal
+    size."""
+    from numcodecs import Blosc, blosc
+    try:
+        blosc.use_threads = True
+        blosc.set_nthreads(max(1, min(8, os.cpu_count() or 4)))
+    except Exception:  # noqa: BLE001 — single-threaded fallback is always safe
+        pass
     return Blosc(cname="zstd", clevel=3, shuffle=Blosc.SHUFFLE)
+
+
+def _cube_bin_range(edges: np.ndarray, nbins: int, mz: float, tol_ppm: float):
+    """Half-open bin index range ``[a, b)`` of bins overlapping ``[mz - win, mz + win]``.
+
+    Matches ``_bin_pixel``'s ``searchsorted(edges, x, side='right') - 1`` bin assignment,
+    so narrow-tolerance queries (e.g. 5–10 ppm on a 15 ppm cube) never miss peaks that sit
+    between two bin centers. Returns numpy int64 ``(a, b)`` so ``b - a`` promotes float32
+    sums to float64 consistently across :class:`CubeStore` and the in-RAM CSC path."""
+    win = mz * tol_ppm / 1e6
+    a = np.searchsorted(edges, mz - win, side="right") - np.int64(1)
+    b = np.searchsorted(edges, mz + win, side="right")
+    if a < 0:
+        a = np.int64(0)
+    if b > nbins:
+        b = np.int64(nbins)
+    return a, b
+
+
+@_njit(nogil=True)
+def _masked_colsum_nb(data, indices, local_indptr, bmask, out):
+    nb = local_indptr.shape[0] - 1
+    for j in range(nb):
+        s = 0.0
+        lo = local_indptr[j]
+        hi = local_indptr[j + 1]
+        for p in range(lo, hi):
+            if bmask[indices[p]]:
+                s += float(data[p])
+        out[j] = s
 
 
 def _remove(path: str) -> None:
@@ -79,10 +132,10 @@ def _remove(path: str) -> None:
 
 def _write_group_aux(g, comp, *, axis, edges, indptr, colsum, n_pixels, nbins,
                      data_dtype, indices_dtype, fingerprint,
-                     mean=None, pix=None, bin_ppm=None, min_intensity=None):
-    """Write the small in-RAM arrays (axis/edges/indptr/colsum), the optional prime-stats
-    passthrough (mean/pix), and the group attrs+staleness guard — shared by the one-shot
-    :meth:`CubeStore.create` and the streaming :class:`_StreamingCubeWriter`."""
+                     colmax=None, mean=None, pix=None, bin_ppm=None, min_intensity=None):
+    """Write the small in-RAM arrays (axis/edges/indptr/colsum/colmax), the optional
+    prime-stats passthrough (mean/pix), and the group attrs+staleness guard — shared by
+    the one-shot :meth:`CubeStore.create` and the streaming :class:`_StreamingCubeWriter`."""
     def _small(name, arr):
         arr = np.asarray(arr)
         g.create_dataset(name, data=arr, chunks=(max(1, int(arr.shape[0])),), compressor=comp)
@@ -91,6 +144,8 @@ def _write_group_aux(g, comp, *, axis, edges, indptr, colsum, n_pixels, nbins,
     _small("edges", np.asarray(edges, dtype=np.float64))
     _small("indptr", np.ascontiguousarray(indptr, dtype=np.int64))
     _small("colsum", np.asarray(colsum, dtype=np.float64))
+    if colmax is not None:
+        _small("colmax", np.asarray(colmax, dtype=np.float64))
     if mean is not None:
         m_axis, m_vals = (mean if isinstance(mean, tuple) else (axis, mean))
         _small("mean", np.asarray(m_vals))
@@ -120,10 +175,12 @@ class CubeStore:
     """Lazily-read, chunked m/z cube backed by a Zarr group. Quacks like the
     ``(axis, csc, edges)`` tuple for the read paths that matter — :meth:`ion`
     (per-pixel ion image), :meth:`colsum` (the mean-spectrum numerator) and
-    :meth:`max_spectrum`. ``axis``/``edges``/``indptr``/``colsum`` are tiny and
-    kept in RAM; ``data``/``indices`` stay as lazy ``zarr.Array`` handles."""
+    :meth:`max_spectrum`. ``axis``/``edges``/``indptr``/``colsum``/``colmax`` are tiny
+    and kept in RAM; ``data``/``indices`` stay as lazy ``zarr.Array`` handles with a
+    bounded LRU chunk cache."""
 
-    def __init__(self, store, group, *, axis, edges, indptr, colsum, n_pixels, nbins):
+    def __init__(self, store, group, *, axis, edges, indptr, colsum, n_pixels, nbins,
+                 colmax=None, min_intensity=None):
         self._store = store          # zarr ZipStore — kept open for lazy chunk reads
         self._g = group
         self.path = str(getattr(store, "path", "") or "")    # on-disk location (ZipStore)
@@ -131,10 +188,17 @@ class CubeStore:
         self.edges = np.asarray(edges, dtype=np.float64)     # float64[nbins+1] (RAM)
         self.indptr = np.asarray(indptr, dtype=np.int64)     # int64[nbins+1]   (RAM)
         self._colsum = np.asarray(colsum, dtype=np.float64)  # cube.T @ ones    (RAM)
+        self._colmax = (np.asarray(colmax, dtype=np.float64)
+                        if colmax is not None else None)     # skyline          (RAM)
+        self.min_intensity = (None if min_intensity is None else float(min_intensity))
         self.n_pixels = int(n_pixels)
         self.nbins = int(nbins)
         self._data = group["data"]                           # zarr.Array (lazy)
         self._indices = group["indices"]                     # zarr.Array (lazy)
+        self._chunk_size = int(self._data.chunks[0]) if self._data.chunks else _DATA_CHUNK
+        self._chunk_cache: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+        self._chunk_lock = threading.Lock()
+        self._max_cached_chunks = _CHUNK_CACHE_MAX
 
     # ----- quack like the in-RAM CSC for cache keys ------------------------ #
     @property
@@ -168,6 +232,12 @@ class CubeStore:
         # Cheap here (we hold the whole CSC), tiny to store, and lets reopen serve the
         # whole-slide mean spectrum without reading a single data chunk.
         colsum = np.asarray(csc.T @ np.ones(n_px)).ravel().astype(np.float64)
+        if n_px > 0 and nbins > 0:
+            mx = csc.max(axis=0)
+            colmax = (mx.toarray().ravel() if hasattr(mx, "toarray")
+                      else np.asarray(mx).ravel()).astype(np.float64)
+        else:
+            colmax = np.zeros(nbins, dtype=np.float64)
 
         comp = _blosc()
         tmp = path + ".tmp"
@@ -180,7 +250,7 @@ class CubeStore:
             g.create_dataset("data", data=data, chunks=dchunk, compressor=comp)
             g.create_dataset("indices", data=indices, chunks=dchunk, compressor=comp)
             _write_group_aux(g, comp, axis=axis, edges=edges, indptr=indptr, colsum=colsum,
-                             n_pixels=n_px, nbins=nbins, data_dtype=data.dtype,
+                             colmax=colmax, n_pixels=n_px, nbins=nbins, data_dtype=data.dtype,
                              indices_dtype=indices.dtype, fingerprint=fingerprint,
                              mean=mean, pix=pix, bin_ppm=bin_ppm, min_intensity=min_intensity)
         finally:
@@ -228,11 +298,13 @@ class CubeStore:
             if int(a.get("n_pixels", -1)) != int(n_pixels):
                 store.close()
                 return None
+            colmax = g["colmax"][:] if "colmax" in g else None
             return cls(
                 store, g,
                 axis=g["axis"][:], edges=g["edges"][:],
                 indptr=g["indptr"][:], colsum=g["colsum"][:],
                 n_pixels=int(a["n_pixels"]), nbins=int(a["nbins"]),
+                colmax=colmax, min_intensity=a.get("min_intensity"),
             )
         except Exception:  # noqa: BLE001 — a corrupt/partial cache must never be fatal
             if store is not None:
@@ -262,22 +334,58 @@ class CubeStore:
         return mean, pix
 
     # ----- the read paths -------------------------------------------------- #
+    def _read_chunk(self, cid: int) -> tuple[np.ndarray, np.ndarray]:
+        """Decompress one ``(data, indices)`` Zarr chunk, backed by a bounded thread-safe
+        LRU cache so adjacent/repeated ion queries skip redundant Blosc decompression."""
+        with self._chunk_lock:
+            hit = self._chunk_cache.get(cid)
+            if hit is not None:
+                self._chunk_cache.move_to_end(cid)
+                return hit
+        csize = self._chunk_size
+        start = cid * csize
+        end = min(start + csize, self.nnz)
+        pair = (np.asarray(self._data[start:end]), np.asarray(self._indices[start:end]))
+        with self._chunk_lock:
+            self._chunk_cache[cid] = pair
+            self._chunk_cache.move_to_end(cid)
+            while len(self._chunk_cache) > self._max_cached_chunks:
+                self._chunk_cache.popitem(last=False)
+        return pair
+
+    def _read_range(self, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+        """Read ``(data[lo:hi], indices[lo:hi])`` through the chunk LRU cache."""
+        if hi <= lo:
+            return (np.empty(0, dtype=self._data.dtype),
+                    np.empty(0, dtype=self._indices.dtype))
+        csize = self._chunk_size
+        c0 = lo // csize
+        c1 = (hi - 1) // csize
+        if c0 == c1:
+            cd, ci = self._read_chunk(c0)
+            off = c0 * csize
+            return cd[lo - off:hi - off], ci[lo - off:hi - off]
+        ds, is_ = [], []
+        for cid in range(c0, c1 + 1):
+            cd, ci = self._read_chunk(cid)
+            off = cid * csize
+            s = max(0, lo - off)
+            e = min(cd.shape[0], hi - off)
+            ds.append(cd[s:e])
+            is_.append(ci[s:e])
+        return np.concatenate(ds), np.concatenate(is_)
+
     def column_slice(self, a, b):
         """A small in-RAM ``csc_matrix`` for m/z bins ``[a:b]`` — reads only the
-        ``data``/``indices`` chunks covering ``indptr[a]:indptr[b]``. Byte-identical
-        to ``full_csc[:, a:b]``."""
+        ``data``/``indices`` chunks covering ``indptr[a]:indptr[b]`` (via the LRU chunk
+        cache). Byte-identical to ``full_csc[:, a:b]``."""
         from scipy import sparse
 
         a = int(a)
         b = max(int(b), a)
         lo = int(self.indptr[a])
         hi = int(self.indptr[b])
-        if hi > lo:
-            data = self._data[lo:hi]
-            indices = self._indices[lo:hi]
-        else:                                   # empty window — no chunk reads at all
-            data = np.empty(0, dtype=self._data.dtype)
-            indices = np.empty(0, dtype=self._indices.dtype)
+        data, indices = self._read_range(lo, hi)
         local_indptr = (self.indptr[a:b + 1] - lo).astype(self.indptr.dtype)
         return sparse.csc_matrix((data, indices, local_indptr),
                                  shape=(self.n_pixels, b - a))
@@ -287,13 +395,7 @@ class CubeStore:
         to :meth:`MSIDataset._cube_ion`, but the column range is read lazily via
         :meth:`column_slice` instead of sliced from a resident CSC."""
         n = self.n_pixels if n_pixels is None else int(n_pixels)
-        win = mz * tol_ppm / 1e6
-        # Keep a/b as the numpy ints searchsorted returns (do NOT coerce to Python int):
-        # _cube_ion divides the float32 sum by `b - a` as a numpy int64, which promotes the
-        # mean to float64. A Python-int divisor would leave it float32 — a different rounding,
-        # breaking the bit-for-bit contract with the in-RAM path.
-        a = np.searchsorted(self.axis, mz - win, side="left")
-        b = np.searchsorted(self.axis, mz + win, side="right")
+        a, b = _cube_bin_range(self.edges, self.nbins, mz, tol_ppm)
         if b <= a:
             return np.zeros(n)
         sub = self.column_slice(a, b)
@@ -307,13 +409,26 @@ class CubeStore:
 
         ``bmask is None`` returns the stored ``cube.T @ ones`` (byte-identical to
         the in-RAM path, served without touching a data chunk). A boolean ``bmask``
-        streams the cube in bin blocks computing ``cube[:, block].T @ w`` — each
-        bin's value depends only on its own column, so the block-wise result equals
-        the full ``cube.T @ w`` exactly."""
+        streams the cube in bin blocks using the compiled masked column-sum kernel
+        (or sparse fallback) — each bin's value depends only on its own column, so
+        the block-wise result equals the full ``cube.T @ w`` bit-for-bit."""
         if bmask is None:
             return self._colsum.copy()
-        w = np.asarray(bmask, dtype=bool).astype(float)
+        bm = np.ascontiguousarray(bmask, dtype=np.bool_)
         out = np.empty(self.nbins, dtype=np.float64)
+        if _HAS_NUMBA:
+            for a in range(0, self.nbins, _BIN_BLOCK):
+                b = min(a + _BIN_BLOCK, self.nbins)
+                lo = int(self.indptr[a])
+                hi = int(self.indptr[b])
+                if hi <= lo:
+                    out[a:b] = 0.0
+                    continue
+                data, indices = self._read_range(lo, hi)
+                local_indptr = np.ascontiguousarray(self.indptr[a:b + 1] - lo, dtype=np.int64)
+                _masked_colsum_nb(data, indices, local_indptr, bm, out[a:b])
+            return out
+        w = bm.astype(float)
         for a in range(0, self.nbins, _BIN_BLOCK):
             b = min(a + _BIN_BLOCK, self.nbins)
             out[a:b] = np.asarray(self.column_slice(a, b).T @ w).ravel()
@@ -321,9 +436,11 @@ class CubeStore:
 
     def max_spectrum(self, mask=None):
         """Per-bin maximum across pixels (the skyline) — identical result to
-        :meth:`MSIDataset.cube_max_spectrum`, streamed in bin blocks. A boolean
-        ``mask`` restricts to those rows."""
+        :meth:`MSIDataset.cube_max_spectrum`. When ``mask is None`` and ``colmax`` was
+        persisted at build time, returns in O(1) without reading any data chunks."""
         axis = np.asarray(self.axis, dtype=float)
+        if mask is None and self._colmax is not None:
+            return axis, self._colmax.astype(float).copy()
         idx = None
         if mask is not None:
             idx = np.flatnonzero(np.asarray(mask, dtype=bool))
@@ -343,10 +460,13 @@ class CubeStore:
 
     # ----- lifecycle ------------------------------------------------------- #
     def close(self):
-        """Release the underlying ZipStore file handle. Idempotent. Called when a
-        dataset drops its cube (rebuild / preprocessing change / release) so the
-        cache file isn't held open — important on Windows, where an open handle
+        """Release the underlying ZipStore file handle and chunk cache. Idempotent.
+        Called when a dataset drops its cube (rebuild / preprocessing change / release)
+        so the cache file isn't held open — important on Windows, where an open handle
         blocks the atomic replace of a rebuilt cube."""
+        cache = getattr(self, "_chunk_cache", None)
+        if cache is not None:
+            cache.clear()
         store = getattr(self, "_store", None)
         if store is not None:
             try:
@@ -430,20 +550,20 @@ class _StreamingCubeWriter:
         self._buf_i = [rem_i] if rem_i.size else []
         self._buf_n = int(rem_d.size)
 
-    def finalize(self, colsum, *, mean=None, pix=None):
-        """Flush the tail, write axis/edges/indptr/colsum + attrs, and atomically publish.
-        Returns the opened :class:`CubeStore`."""
+    def finalize(self, colsum, *, colmax=None, mean=None, pix=None):
+        """Flush the tail, write axis/edges/indptr/colsum/colmax + attrs, and atomically
+        publish. Returns the opened :class:`CubeStore`."""
         self._flush(whole_chunks_only=False)
         if self._off != self._nnz:
             self.abort()
             raise ValueError(f"streaming cube wrote {self._off} of {self._nnz} entries")
         try:
             _write_group_aux(self._g, self._comp, axis=self._axis, edges=self._edges,
-                             indptr=self._indptr, colsum=colsum, n_pixels=self._n_pixels,
-                             nbins=self._nbins, data_dtype=self._data_dtype,
-                             indices_dtype=self._indices_dtype, fingerprint=self._fingerprint,
-                             mean=mean, pix=pix, bin_ppm=self._bin_ppm,
-                             min_intensity=self._min_intensity)
+                             indptr=self._indptr, colsum=colsum, colmax=colmax,
+                             n_pixels=self._n_pixels, nbins=self._nbins,
+                             data_dtype=self._data_dtype, indices_dtype=self._indices_dtype,
+                             fingerprint=self._fingerprint, mean=mean, pix=pix,
+                             bin_ppm=self._bin_ppm, min_intensity=self._min_intensity)
         finally:
             self._store.close()
         os.replace(self.tmp, self.path)

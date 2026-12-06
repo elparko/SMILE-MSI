@@ -358,3 +358,55 @@ def test_modality_grid_validates_shapes():
     with pytest.raises(ValueError, match="feature_names"):
         comap.ModalityGrid(kind="generic", feature_names=["a"],
                            coords_um=np.zeros((3, 2)), values=np.zeros((3, 2)))
+
+
+def test_sparse_resample_and_correlation_match_dense_without_full_densify(ds, monkeypatch):
+    """Sparse resampling and cross-modality correlation match dense identically
+    without calling _as_dense on the full sparse matrix."""
+    sparse = pytest.importorskip("scipy.sparse")
+    coords = np.asarray(ds.coordinates, dtype=float)
+    # Include duplicate locations on pixel (0, 0) and leave last 4 pixels uncovered
+    loc = np.vstack([coords[:-4], coords[0:1], coords[1:2]])
+    rng = np.random.default_rng(42)
+    dense_vals = rng.random((loc.shape[0], 5))
+    dense_vals[dense_vals < 0.6] = 0.0
+    csr_vals = sparse.csr_matrix(dense_vals)
+    names = [f"g{i}" for i in range(5)]
+
+    grid_dense = comap.ModalityGrid(kind="transcriptomics", feature_names=names,
+                                    coords_um=loc.copy(), values=dense_vals)
+    grid_sparse = comap.ModalityGrid(kind="transcriptomics", feature_names=names,
+                                     coords_um=loc.copy(), values=csr_vals)
+
+    def forbid_as_dense(_v):
+        raise AssertionError("_as_dense must not be called on sparse ModalityGrid")
+
+    monkeypatch.setattr(comap, "_as_dense", forbid_as_dense)
+
+    for agg in ("mean", "sum", "max"):
+        Md, _ = comap.resample_to_msi(grid_dense, ds, agg=agg)
+        Ms, _ = comap.resample_to_msi(grid_sparse, ds, agg=agg)
+        np.testing.assert_allclose(Ms, Md, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # Sparse-preserving helper stays sparse and matches dense on hit rows
+    Xsp, hit, _ = comap._resample_to_msi_sparse(grid_sparse, ds, agg="mean")
+    assert sparse.issparse(Xsp)
+    Md_mean, _ = comap.resample_to_msi(grid_dense, ds, agg="mean")
+    np.testing.assert_allclose(Xsp[hit].toarray(), Md_mean[hit], rtol=1e-12, atol=1e-12)
+    assert np.isnan(Md_mean[~hit]).all()
+
+    # Cross-modality correlation (pearson & spearman) and region comparison match dense
+    peaks = [100.0, 200.0]
+    for method in ("pearson", "spearman"):
+        cc_d = comap.cross_modality_correlation(ds, peaks, grid_dense, mask=None,
+                                                norm="none", min_pixels=5, method=method)
+        cc_s = comap.cross_modality_correlation(ds, peaks, grid_sparse, mask=None,
+                                                norm="none", min_pixels=5, method=method)
+        assert cc_s.n_pixels == cc_d.n_pixels
+        np.testing.assert_allclose(cc_s.matrix, cc_d.matrix, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    left = coords[:, 0] < 3
+    right = coords[:, 0] >= 3
+    rc_d = comap.cross_region_comparison(ds, peaks, grid_dense, {"L": left, "R": right})
+    rc_s = comap.cross_region_comparison(ds, peaks, grid_sparse, {"L": left, "R": right})
+    np.testing.assert_allclose(rc_s.matrix, rc_d.matrix, rtol=1e-12, atol=1e-12)

@@ -166,12 +166,132 @@ def build_session(*, source, settings, peaks, active_mz=None, labels=None,
     }
 
 
+def masks_sidecar_path(session_path: str) -> str:
+    """Path of the compressed binary sidecar holding region pixel masks and segmentation
+    labels beside a session JSON (``<stem>.masks.npz``)."""
+    return os.path.splitext(str(session_path))[0] + ".masks.npz"
+
+
+def feature_cache_path(session_dir_or_path: str) -> str:
+    """Path of the persisted feature-matrix cache (``<stem>.features.npz`` beside a
+    session file, or ``features.npz`` inside a directory)."""
+    p = str(session_dir_or_path)
+    if os.path.isdir(p):
+        return os.path.join(p, "features.npz")
+    return os.path.splitext(p)[0] + ".features.npz"
+
+
+def _extract_masks_for_sidecar(session: dict) -> tuple[dict, dict[str, np.ndarray]]:
+    """Return ``(slim_session, arrays)`` with heavy pixel-index lists and segmentation
+    labels offloaded to ``arrays`` (replaced by compact ``{"_ref": key, "len": n}``
+    markers in ``slim_session``). Does not mutate the caller's ``session`` dict."""
+    arrays: dict[str, np.ndarray] = {}
+    out = dict(session)
+
+    seg = out.get("segmentation")
+    if isinstance(seg, dict) and isinstance(seg.get("labels"), (list, np.ndarray)):
+        arr = np.asarray(seg["labels"], dtype=np.int32)
+        if arr.size > 0:
+            arrays["seg_labels"] = arr
+            seg_copy = dict(seg)
+            seg_copy["labels"] = {"_ref": "seg_labels", "len": int(arr.size)}
+            out["segmentation"] = seg_copy
+
+    regs = out.get("regions")
+    if isinstance(regs, dict):
+        regs_copy = None
+        for k in ("A", "B"):
+            val = regs.get(k)
+            if isinstance(val, (list, np.ndarray)) and len(val) > 0:
+                if regs_copy is None:
+                    regs_copy = dict(regs)
+                arr = np.asarray(val, dtype=np.int32)
+                rk = f"reg_{k}"
+                arrays[rk] = arr
+                regs_copy[k] = {"_ref": rk, "len": int(arr.size)}
+        if regs_copy is not None:
+            out["regions"] = regs_copy
+
+    nrs = out.get("named_regions")
+    if isinstance(nrs, list):
+        new_nrs = None
+        for idx, rg in enumerate(nrs):
+            if not isinstance(rg, dict):
+                continue
+            val = rg.get("mask")
+            if isinstance(val, (list, np.ndarray)) and len(val) > 0:
+                if new_nrs is None:
+                    new_nrs = list(nrs)
+                arr = np.asarray(val, dtype=np.int32)
+                rk = f"nr_{idx}"
+                arrays[rk] = arr
+                rg_copy = dict(rg)
+                rg_copy["mask"] = {"_ref": rk, "len": int(arr.size)}
+                new_nrs[idx] = rg_copy
+        if new_nrs is not None:
+            out["named_regions"] = new_nrs
+
+    if arrays:
+        out["_masks_sidecar"] = True
+    return out, arrays
+
+
+def _restore_masks_from_sidecar(path: str, data: dict) -> None:
+    """Hydrate any ``{"_ref": ...}`` mask/label entries in ``data`` from the sibling
+    ``.masks.npz`` sidecar, restoring exact Python ``list[int]`` structures. Legacy
+    inline-JSON sessions (no sidecar markers) are left untouched."""
+    has_flag = bool(data.pop("_masks_sidecar", False))
+    if not has_flag:
+        return
+    mpath = masks_sidecar_path(path)
+    if not os.path.exists(mpath):
+        return
+    try:
+        with np.load(mpath, allow_pickle=False) as z:
+            def _resolve(val):
+                if isinstance(val, dict) and "_ref" in val:
+                    rk = val["_ref"]
+                    if rk in z.files:
+                        return z[rk].astype(int).tolist()
+                    return []
+                return val
+
+            seg = data.get("segmentation")
+            if isinstance(seg, dict) and isinstance(seg.get("labels"), dict):
+                seg["labels"] = _resolve(seg["labels"])
+            regs = data.get("regions")
+            if isinstance(regs, dict):
+                for k in ("A", "B"):
+                    if isinstance(regs.get(k), dict):
+                        regs[k] = _resolve(regs[k])
+            for rg in data.get("named_regions") or []:
+                if isinstance(rg, dict) and isinstance(rg.get("mask"), dict):
+                    rg["mask"] = _resolve(rg["mask"])
+    except Exception:  # noqa: BLE001 — degrade gracefully if sidecar is corrupt
+        pass
+
+
 def save_session(path: str, session: dict) -> str:
-    # atomic write: temp + fsync + replace, so a crash mid-write can't corrupt an
-    # existing session file (same safeguard as library.save_library).
+    # Offload heavy region masks & segmentation labels to a compact compressed binary
+    # sidecar (<stem>.masks.npz) written atomically BEFORE the session JSON, so a crash
+    # mid-write can't leave a dangling reference or corrupt an existing session file.
+    slim, arrays = _extract_masks_for_sidecar(session)
+    mpath = masks_sidecar_path(path)
+    if arrays:
+        mtmp = mpath + ".tmp"
+        with open(mtmp, "wb") as mf:
+            np.savez_compressed(mf, **arrays)
+            mf.flush()
+            os.fsync(mf.fileno())
+        os.replace(mtmp, mpath)
+    elif os.path.exists(mpath):
+        try:
+            os.remove(mpath)
+        except OSError:
+            pass
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(session, f, indent=2)
+        json.dump(slim, f, indent=2)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
@@ -181,6 +301,7 @@ def save_session(path: str, session: dict) -> str:
 def load_session(path: str) -> dict:
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
+    _restore_masks_from_sidecar(path, data)
     # forward/backward-compatible: default any keys a v1 (or future) file may lack so
     # callers can read them unconditionally.
     data.setdefault("settings", {})
@@ -205,6 +326,54 @@ def load_session(path: str) -> dict:
     # runs unconditionally, load never reads data["version"].
     _migrate_fold_change_to_log2(data)
     return data
+
+
+def save_feature_cache(session_dir_or_path: str, key_meta: dict, mz_arr,
+                       feat_matrix) -> str | None:
+    """Persist an extracted feature matrix ``(mz_arr, feat_matrix)`` + ``key_meta`` dict
+    to a fast binary ``.npz`` sidecar so reopening restores features instantly without
+    re-streaming the slide. Atomic write; best-effort (returns path or ``None``)."""
+    try:
+        path = feature_cache_path(session_dir_or_path)
+        meta_json = json.dumps(dict(key_meta or {}), sort_keys=True)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            np.savez(
+                f,
+                meta=np.asarray(meta_json),
+                mz=np.asarray(mz_arr, dtype=np.float64),
+                matrix=np.asarray(feat_matrix, dtype=np.float32),
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return path
+    except Exception:  # noqa: BLE001 — caching is best-effort, never fatal
+        return None
+
+
+def load_feature_cache(session_dir_or_path: str,
+                       expected_meta: dict | None = None) -> tuple[np.ndarray, np.ndarray, dict] | None:
+    """Load a persisted feature-matrix cache written by :func:`save_feature_cache`.
+
+    When ``expected_meta`` is given, every key/value in ``expected_meta`` must match the
+    stored metadata or ``None`` is returned (staleness guard). Returns
+    ``(mz_arr, feat_matrix, meta)`` or ``None`` if missing/corrupt/mismatched."""
+    path = feature_cache_path(session_dir_or_path)
+    if not os.path.exists(path):
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            meta = json.loads(str(z["meta"]))
+            if expected_meta is not None:
+                for k, v in expected_meta.items():
+                    if meta.get(k) != v:
+                        return None
+            return (np.asarray(z["mz"], dtype=np.float64),
+                    np.asarray(z["matrix"], dtype=np.float32),
+                    meta)
+    except Exception:  # noqa: BLE001 — corrupt/stale cache must never be fatal
+        return None
 
 
 def _migrate_fold_change_to_log2(data: dict) -> None:
@@ -616,7 +785,7 @@ def best_existing_session(source, fingerprint, n_pixels=None) -> str | None:
     d = sessions_dir()
     best, best_key = None, None
     for fn in os.listdir(d):
-        if not fn.endswith(".json"):
+        if not fn.endswith(".json") or fn.startswith("."):
             continue
         path = os.path.join(d, fn)
         try:
@@ -657,40 +826,84 @@ def existing_named_regions(path) -> list:
         return []
 
 
-def _scan_json_dir(directory: str, summarize) -> list[dict]:
+def _scan_json_dir(directory: str, summarize, *, index_name: str | None = None) -> list[dict]:
     """Load every ``*.json`` in ``directory`` (corrupt/partial files skipped) and map each
     parsed ``(filename, data)`` through ``summarize(fn, data) -> dict``, stamping ``path``
     and ``mtime`` onto every record. Returns the summaries newest-first. Shared by
-    :func:`list_managed` and :func:`smile_msi.cohort.list_cohorts`."""
+    :func:`list_managed` and :func:`smile_msi.cohort.list_cohorts`.
+
+    When ``index_name`` is given (e.g. ``".session_index.json"``), caches each file's
+    summary keyed by ``(mtime_ns, size)`` so listing sessions doesn't re-parse large
+    session JSONs on every startup (auto-invalidated on any file modification)."""
+    idx_path = os.path.join(directory, index_name) if index_name else None
+    old_index: dict[str, dict] = {}
+    if idx_path and os.path.exists(idx_path):
+        try:
+            with open(idx_path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                old_index = loaded
+        except (OSError, json.JSONDecodeError, ValueError):
+            old_index = {}
+
+    new_index: dict[str, dict] = {}
     out = []
     for fn in sorted(os.listdir(directory)):
-        if not fn.endswith(".json"):
+        if not fn.endswith(".json") or fn.startswith("."):
             continue
         path = os.path.join(directory, fn)
         try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            mtime = os.stat(path).st_mtime
-        except (OSError, json.JSONDecodeError, ValueError):
+            st = os.stat(path)
+        except OSError:
             continue
-        rec = summarize(fn, data)
+        mtime = st.st_mtime
+        mtime_ns = int(st.st_mtime_ns)
+        size = int(st.st_size)
+        cached = old_index.get(fn)
+        if (idx_path and isinstance(cached, dict)
+                and cached.get("mtime_ns") == mtime_ns
+                and cached.get("size") == size
+                and isinstance(cached.get("rec"), dict)):
+            rec = dict(cached["rec"])
+            new_index[fn] = cached
+        else:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            rec = summarize(fn, data)
+            if idx_path:
+                new_index[fn] = {"mtime_ns": mtime_ns, "size": size, "rec": dict(rec)}
         rec["path"] = path
         rec["mtime"] = mtime
         out.append(rec)
+
+    if idx_path and new_index != old_index:
+        try:
+            tmp = idx_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(new_index, f)
+                f.flush()
+            os.replace(tmp, idx_path)
+        except OSError:
+            pass
+
     out.sort(key=lambda r: r["mtime"], reverse=True)
     return out
 
 
 def list_managed() -> list[dict]:
     """Summaries of every managed session, newest first, for the startup launcher.
-    Corrupt/partial files are skipped (mirrors library's defensive load)."""
+    Corrupt/partial files are skipped (mirrors library's defensive load). Backed by a
+    lightweight mtime/size-validated summary index cache (``.session_index.json``)."""
     return _scan_json_dir(sessions_dir(), lambda fn, data: {
         "source": data.get("source", ""),
         "name": _display_name(data.get("source", "")),
         "n_pixels": data.get("n_pixels"),
         "n_features": len(data.get("peaks", []) or []),
         "active_mz": data.get("active_mz"),
-    })
+    }, index_name=".session_index.json")
 
 
 # --------------------------------------------------------------------------- #
@@ -712,7 +925,8 @@ def _path_size(path: str) -> int:
         return 0
 
 
-_COMPANION_SUFFIXES = (".cube.zarr", ".cache.npz", ".runs", "__thumbs")
+_COMPANION_SUFFIXES = (".cube.zarr", ".cache.npz", ".masks.npz", ".features.npz",
+                       ".runs", "__thumbs")
 
 
 def cache_inventory(directory: str | None = None) -> list[dict]:
@@ -736,7 +950,7 @@ def cache_inventory(directory: str | None = None) -> list[dict]:
     rows: list[dict] = []
     for fn in names:
         path = os.path.join(d, fn)
-        if fn.endswith(".json"):
+        if fn.endswith(".json") and not fn.startswith("."):
             stem = fn[:-5]
             try:
                 with open(path, encoding="utf-8") as f:
@@ -786,6 +1000,7 @@ def cache_inventory(directory: str | None = None) -> list[dict]:
             if fn.endswith(suf):
                 stem = fn[: -len(suf)]
                 kind = {".cube.zarr": "cube", ".cache.npz": "legacy cube",
+                        ".masks.npz": "masks", ".features.npz": "features",
                         ".runs": "runs", "__thumbs": "thumbnails"}[suf]
                 break
         if kind == "other":

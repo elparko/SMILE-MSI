@@ -72,6 +72,19 @@ SPEC: dict[str, tuple[str, str]] = {
     "navigate": ("fa6s.arrow-right",        "→"),   # → go-to / send-to another view
     "up":       ("fa6s.arrow-up",           "↑"),   # ↑ reorder up
     "down":     ("fa6s.arrow-down",         "↓"),   # ↓ reorder down
+    # appearance / productivity
+    "sun":      ("fa6s.sun",                "☀"),   # ☀ light theme toggle
+    "moon":     ("fa6s.moon",               "☾"),   # ☾ dark theme toggle
+    "keyboard": ("fa6s.keyboard",           "⌨"),   # ⌨ keyboard shortcuts dialog
+    "sparkles": ("fa6s.wand-magic-sparkles", "✦"),  # ✦ smart / AI / auto-suggest action
+    "command":  ("fa6s.terminal",           "⌘"),   # ⌘ command palette
+    "bolt":     ("fa6s.bolt",               "⚡"),   # ⚡ quick action
+    "queue":    ("fa6s.layer-group",        "☰"),   # ☰ analysis job queue
+    "eye":      ("fa6s.eye",                "◉"),   # ◉ show / visibility
+    "trace":    ("fa6s.chart-line",         "∿"),   # ∿ spectrum traces manager
+    "palette":  ("fa6s.palette",            "◐"),   # ◐ colour palette presets
+    "fit":      ("fa6s.expand",             "⤢"),   # ⤢ fit image to viewport
+    "search":   ("fa6s.magnifying-glass",   "\U0001F50D"),  # 🔍 search / command palette input
 }
 
 # Cache resolved icons per (name, colour) — qtawesome rendering and the fallback
@@ -106,7 +119,8 @@ def glyph(name: str) -> str:
 
 
 def _fg_color() -> str:
-    """The current palette's button-text colour, so icons stay legible in light & dark."""
+    """The current palette's icon ink — matches ButtonText 1:1 so toolbar icons and
+    labels share identical visual weight in both Dark and Light modes."""
     app = QtWidgets.QApplication.instance()
     if app is None:
         return "#888888"
@@ -139,40 +153,132 @@ def _glyph_icon(ch: str, color: str, size: int = 18) -> QtGui.QIcon:
     return QtGui.QIcon(pm)
 
 
-def icon(name: str, *, color: str | None = None, active: bool = False) -> QtGui.QIcon:
-    """Resolve a canonical action *name* to a themed :class:`QIcon`.
+def _disabled_color() -> str:
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        return "#777777"
+    return app.palette().color(QtGui.QPalette.Disabled, QtGui.QPalette.ButtonText).name()
 
-    ``color`` forces a hex colour; ``active=True`` tints with the accent (for a
-    toggled-on / current state). With qtawesome present this is a crisp recoloured
-    vector glyph; without it, a pixmap painted from the action's unicode fallback.
-    Unknown names return a null icon (callers no-op on a null icon). Cached per
-    (name, colour) and invalidated by :func:`on_theme_changed`."""
-    spec = SPEC.get(name)
-    if spec is None:
-        return QtGui.QIcon()
-    col = color or (_accent() if active else _fg_color())
+
+def _glyph_pixmap(ch: str, color: str, width: int, height: int, dpr: float = 1.0) -> QtGui.QPixmap:
+    """Paint a unicode glyph into a transparent HiDPI pixmap (no-qtawesome fallback)."""
+    pw, ph = max(1, round(width * dpr)), max(1, round(height * dpr))
+    pm = QtGui.QPixmap(pw, ph)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    p.setRenderHint(QtGui.QPainter.TextAntialiasing)
+    p.setPen(QtGui.QColor(color))
+    f = p.font()
+    f.setPixelSize(max(6, int(min(width, height) * 0.82)))
+    p.setFont(f)
+    p.drawText(QtCore.QRect(0, 0, width, height), QtCore.Qt.AlignCenter, ch)
+    p.end()
+    return pm
+
+
+def _raw_icon(name: str, col: str) -> QtGui.QIcon:
+    """Resolve and cache the concrete qtawesome/glyph QIcon for ``(name, col)``."""
     key = (name, col)
     hit = _CACHE.get(key)
     if hit is not None:
         return hit
-    qid, fallback = spec
+    qid, fallback = SPEC[name]
     qta = _qta_mod()
     if qta is not None:
         try:
             ico = qta.icon(qid, color=col)
         except Exception:                       # noqa: BLE001 — bad id / no app yet → fall back
-            ico = _glyph_icon(fallback, col)
+            ico = QtGui.QIcon(_glyph_pixmap(fallback, col, 18, 18))
     else:
-        ico = _glyph_icon(fallback, col)
+        ico = QtGui.QIcon(_glyph_pixmap(fallback, col, 18, 18))
     _CACHE[key] = ico
     return ico
 
 
-def on_theme_changed() -> None:
-    """Drop the icon cache so the next repaint pulls palette-correct colours.
+class _ThemedIconEngine(QtGui.QIconEngine):
+    """Dynamic, HiDPI-aware QIconEngine that resolves ink colour from the *live*
+    QApplication palette at paint time.
 
-    Call from :func:`smile_msi.gui.common.set_theme` (the live Light/Dark switch) — the
-    same path that re-themes open plots. Widgets re-pull their icon on the next paint;
-    for already-built buttons that cache the QIcon, callers may re-set it, but most are
-    rebuilt when their tab is revisited."""
+    Every button, menu action, tab, combo, or list item carrying this icon automatically
+    re-tints on a live Light ↔ Dark switch with zero widget walking and zero dangling
+    references."""
+
+    def __init__(self, name: str, *, color: str | None = None, active: bool = False):
+        super().__init__()
+        self._name = name
+        self._fixed_color = color
+        self._active = active
+
+    def clone(self) -> "_ThemedIconEngine":
+        return _ThemedIconEngine(self._name, color=self._fixed_color, active=self._active)
+
+    def _color_for(self, mode: QtGui.QIcon.Mode, state: QtGui.QIcon.State) -> str:
+        if self._fixed_color is not None:
+            return self._fixed_color
+        if mode == QtGui.QIcon.Mode.Disabled:
+            return _disabled_color()
+        if self._active or state == QtGui.QIcon.State.On:
+            return _accent()
+        return _fg_color()
+
+    def _render_pixmap(self, size: QtCore.QSize, mode: QtGui.QIcon.Mode,
+                       state: QtGui.QIcon.State, dpr: float = 1.0) -> QtGui.QPixmap:
+        w, h = size.width(), size.height()
+        if w <= 0 or h <= 0:
+            return QtGui.QPixmap()
+        col = self._color_for(mode, state)
+        dpr = max(1.0, float(dpr or 1.0))
+        raw = _raw_icon(self._name, col)
+        phys = QtCore.QSize(max(1, round(w * dpr)), max(1, round(h * dpr)))
+        pm = raw.pixmap(phys, QtGui.QIcon.Mode.Normal, state)
+        if pm.isNull():
+            pm = _glyph_pixmap(SPEC[self._name][1], col, w, h, dpr=dpr)
+        else:
+            pm.setDevicePixelRatio(dpr)
+        return pm
+
+    def pixmap(self, size: QtCore.QSize, mode: QtGui.QIcon.Mode,
+               state: QtGui.QIcon.State) -> QtGui.QPixmap:
+        return self._render_pixmap(size, mode, state, dpr=1.0)
+
+    def paint(self, painter: QtGui.QPainter, rect: QtCore.QRect,
+              mode: QtGui.QIcon.Mode, state: QtGui.QIcon.State) -> None:
+        if rect.isEmpty() or rect.width() <= 0 or rect.height() <= 0:
+            return
+        dev = painter.device()
+        dpr = dev.devicePixelRatioF() if dev is not None else 1.0
+        pm = self._render_pixmap(rect.size(), mode, state, dpr=dpr)
+        if not pm.isNull():
+            painter.drawPixmap(rect, pm)
+
+
+# Dynamic wrapper icons — bounded by SPEC size (fixed set of action names)
+_ICON_CACHE: dict[tuple[str, str | None, bool], QtGui.QIcon] = {}
+
+
+def icon(name: str, *, color: str | None = None, active: bool = False) -> QtGui.QIcon:
+    """Resolve a canonical action *name* to a live-themed :class:`QIcon`.
+
+    ``color`` forces a fixed hex colour; ``active=True`` tints with the accent (for a
+    toggled-on / current state); otherwise the icon resolves the active palette's ink
+    colour dynamically at paint time (and dims automatically when disabled). Unknown names
+    return a null icon (callers no-op on a null icon)."""
+    if name not in SPEC:
+        return QtGui.QIcon()
+    key = (name, color, bool(active))
+    hit = _ICON_CACHE.get(key)
+    if hit is not None:
+        return hit
+    ico = QtGui.QIcon(_ThemedIconEngine(name, color=color, active=active))
+    _ICON_CACHE[key] = ico
+    return ico
+
+
+def on_theme_changed() -> None:
+    """Drop cached rendered glyphs so the next paint resolves the new palette cleanly.
+
+    Call from :func:`smile_msi.gui.common.set_theme` (the live Light/Dark switch) — every
+    live widget backed by :class:`_ThemedIconEngine` automatically re-tints on repaint."""
     _CACHE.clear()

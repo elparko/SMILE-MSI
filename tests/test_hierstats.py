@@ -386,3 +386,117 @@ def test_stratified_comparison_records_per_compartment_feasibility():
     fea = res.attrs["per_compartment"]["endoneurium"]["feasibility"]
     assert fea["n_a"] == 3 and fea["n_b"] == 6 and fea["feasible"] is False
     assert res.attrs["n_subjects"] == 9
+
+
+# --------------------------------------------------------------------------- #
+# Regression tests: 1-compartment routing, zero-variance boundary, REML match
+# --------------------------------------------------------------------------- #
+def test_nested_mixed_model_single_compartment_routes_to_student_ttest():
+    """Bug 1 regression: with 1 compartment (1 observation per subject), subject and residual
+    variances are confounded. Route cleanly to a subject-level two-sample Student t-test so
+    p-values are exact and null false-positive rates are calibrated."""
+    from scipy.stats import ttest_ind
+
+    rng = np.random.default_rng(202612)
+    n_a, n_b, n_feat = 5, 6, 200
+    X = rng.normal(10.0, 0.5, (n_a + n_b, n_feat))
+    X[n_a:, 0] += 3.0                                # strong planted shift on feature 0
+    g = np.array(["A"] * n_a + ["B"] * n_b)
+    c = np.array(["endoneurium"] * (n_a + n_b))
+    s = np.array([f"subj_{i}" for i in range(n_a + n_b)])
+
+    res = hs.nested_mixed_model(X, g, c, s, "A", "B", compartments=["endoneurium"])
+    assert bool(res["converged"].all())
+    assert res["p_interaction"].isna().all()
+    assert res.attrs["df_between"] == float(n_a + n_b - 2)
+    assert res["effect_group"].to_numpy() == pytest.approx(res["effect__endoneurium"].to_numpy())
+    assert res["se_group"].to_numpy() == pytest.approx(res["se__endoneurium"].to_numpy())
+    assert res["p_group"].to_numpy() == pytest.approx(res["p__endoneurium"].to_numpy())
+
+    # Exact match to Student's two-sample t-test on every feature
+    ref_p = np.array([ttest_ind(X[:n_a, j], X[n_a:, j], equal_var=True).pvalue
+                      for j in range(n_feat)])
+    assert res["p__endoneurium"].to_numpy() == pytest.approx(ref_p, rel=1e-10, abs=1e-12)
+    # Planted hit detected; null FPR is calibrated (~5%, never inflated)
+    assert res["q__endoneurium"].iloc[0] <= 0.05
+    null_fpr = float((res["p__endoneurium"].to_numpy()[1:] < 0.05).mean())
+    assert null_fpr < 0.12
+
+
+def test_nested_mixed_model_zero_subject_variance_boundary_not_dropped():
+    """Bug 2 regression: features whose between-subject variance hits the 0 boundary must be
+    retained cleanly at their REML/OLS boundary fit rather than silently dropped."""
+    rng = np.random.default_rng(202613)
+    X, g, c, s = _nested_cohort(rng, n_a=4, n_b=5, n_feat=50, subject_sd=0.0)
+    res = hs.nested_mixed_model(X, g, c, s, "normal", "treated", compartments=COMPARTMENTS)
+    assert bool(res["converged"].all())
+    assert res.attrs["n_testable"] == 50
+    assert np.all(np.isfinite(res["p_group"].to_numpy()))
+    assert np.all(np.isfinite(res["p_interaction"].to_numpy()))
+    for comp in COMPARTMENTS:
+        assert np.all(np.isfinite(res[f"se__{comp}"].to_numpy()))
+        assert np.all(np.isfinite(res[f"p__{comp}"].to_numpy()))
+
+
+def test_nested_mixed_model_vectorized_reml_matches_statsmodels():
+    """Verify batched NumPy profile-REML matches statsmodels MixedLM within 1e-3 on both
+    balanced and unbalanced multi-compartment designs (including scattered missing values)."""
+    import warnings
+    import statsmodels.api as sm
+
+    rng = np.random.default_rng(202614)
+    X, g, c, s = _nested_cohort(rng, n_a=4, n_b=5, n_feat=30, subject_sd=0.6)
+    # Create an unbalanced design + scattered NaN in one feature
+    keep = np.delete(np.arange(len(X)), [2, 17])
+    Xu, gu, cu, su = X[keep].copy(), g[keep], c[keep], s[keep]
+    Xu[5, 3] = np.nan                                 # scattered missing pattern on feature 3
+
+    res = hs.nested_mixed_model(Xu, gu, cu, su, "normal", "treated",
+                                compartments=COMPARTMENTS)
+    assert bool(res["converged"].all())
+
+    comp_pos = {name: k for k, name in enumerate(COMPARTMENTS)}
+    g_bin = (gu == "treated").astype(float)
+    c_idx = np.array([comp_pos[x] for x in cu], dtype=int)
+    n_fixed = 2 * len(COMPARTMENTS)
+    simple = []
+    for k in range(len(COMPARTMENTS)):
+        vec = np.zeros(n_fixed)
+        vec[1] = 1.0
+        if k > 0:
+            vec[2 + (len(COMPARTMENTS) - 1) + (k - 1)] = 1.0
+        simple.append(vec)
+    c_group = np.mean(np.vstack(simple), axis=0)
+    R_inter = np.zeros((len(COMPARTMENTS) - 1, n_fixed))
+    for k in range(1, len(COMPARTMENTS)):
+        R_inter[k - 1, 2 + (len(COMPARTMENTS) - 1) + (k - 1)] = 1.0
+
+    checked = 0
+    for j in range(Xu.shape[1]):
+        ok = np.isfinite(Xu[:, j])
+        Dj = hs._nested_design(g_bin[ok], c_idx[ok], len(COMPARTMENTS))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sm_res = sm.MixedLM(Xu[ok, j], Dj, groups=su[ok]).fit(reml=True)
+        if not bool(getattr(sm_res, "converged", True)):
+            continue
+        V_sm = np.asarray(sm_res.cov_params(), dtype=float)[:n_fixed, :n_fixed]
+        if not np.all(np.isfinite(V_sm)):
+            continue
+        # Skip boundary fits where statsmodels' Hessian is known to be degenerate
+        cov_re = float(np.asarray(sm_res.cov_re).ravel()[0])
+        if cov_re <= 1e-6 * float(sm_res.scale):
+            continue
+        beta_sm = np.asarray(sm_res.fe_params, dtype=float)
+        dfb, dfw = hs._bw_dfs(int(ok.sum()), len(set(su[ok])), n_fixed)
+        eff_g, se_g, _, p_g = hs._wald(beta_sm, V_sm, c_group, dfb)
+        p_int = hs._wald_joint(beta_sm, V_sm, R_inter, dfw)
+        assert res["effect_group"].iloc[j] == pytest.approx(eff_g, abs=1e-3)
+        assert res["se_group"].iloc[j] == pytest.approx(se_g, rel=1e-3, abs=1e-4)
+        assert res["p_group"].iloc[j] == pytest.approx(p_g, abs=1e-3)
+        assert res["p_interaction"].iloc[j] == pytest.approx(p_int, abs=1e-3)
+        for k, cname in enumerate(COMPARTMENTS):
+            _, _, _, p_c = hs._wald(beta_sm, V_sm, simple[k], dfb)
+            assert res[f"p__{cname}"].iloc[j] == pytest.approx(p_c, abs=1e-3)
+        checked += 1
+    assert checked >= 15

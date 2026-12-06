@@ -474,19 +474,82 @@ def _msi_pixel_centroids(ds) -> tuple[np.ndarray, float]:
     return xy * float(pitch), float(pitch)
 
 
+def _resample_projection(grid: ModalityGrid, ds, transform=None):
+    """Map modality locations to nearest MSI pixel indices within half a pixel pitch.
+
+    Returns ``(n_pix, n_feat, keep, idx, counts, hit)``.
+    """
+    centroids, pitch = _msi_pixel_centroids(ds)
+    n_pix = centroids.shape[0]
+    n_feat = grid.n_features
+
+    src = _apply_transform(transform, grid.coords_um)    # modality -> MSI frame
+    coords = np.asarray(ds.coordinates, dtype=float)
+    x0, y0 = float(coords[:, 0].min()), float(coords[:, 1].min())
+    src_um = np.column_stack([(src[:, 0] - x0) * pitch, (src[:, 1] - y0) * pitch])
+
+    if n_pix == 0 or grid.n_loc == 0:
+        empty_b = np.zeros(grid.n_loc, dtype=bool)
+        empty_i = np.empty(0, dtype=np.intp)
+        counts = np.zeros(n_pix, dtype=np.intp)
+        return n_pix, n_feat, empty_b, empty_i, counts, np.zeros(n_pix, dtype=bool)
+
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(centroids)
+    dist, idx_all = tree.query(src_um, k=1)
+    keep = dist <= (pitch / 2.0 + 1e-9)
+    idx = np.asarray(idx_all[keep], dtype=np.intp)
+    counts = np.bincount(idx, minlength=n_pix) if idx.size else np.zeros(n_pix, dtype=np.intp)
+    hit = counts > 0
+    return n_pix, n_feat, keep, idx, counts, hit
+
+
+def _build_projection_csr(idx: np.ndarray, counts: np.ndarray,
+                          n_rows: int, agg: str):
+    """Build a ``(n_rows, len(idx))`` CSR projection operator for sum/mean binning."""
+    from scipy import sparse
+
+    n_kept = idx.size
+    cols = np.arange(n_kept, dtype=np.intp)
+    if agg == "sum":
+        weights = np.ones(n_kept, dtype=np.float64)
+    else:                                                # mean
+        weights = 1.0 / counts[idx].astype(np.float64)
+    return sparse.csr_matrix((weights, (idx, cols)), shape=(n_rows, n_kept))
+
+
+def _resample_to_msi_sparse(grid: ModalityGrid, ds, transform=None, agg: str = "mean"):
+    """Sparse-preserving resampling onto the MSI pixel grid (sum/mean only).
+
+    Returns ``(X_csr, hit_mask, feature_names)`` without ever materializing a dense
+    ``(n_pix, n_feat)`` matrix (avoids OOM on large pixel x gene grids).
+    """
+    from scipy import sparse
+
+    if agg not in ("mean", "sum"):
+        raise ValueError(f"sparse resampling supports 'mean'/'sum'; got {agg!r}.")
+    n_pix, n_feat, keep, idx, counts, hit = _resample_projection(grid, ds, transform)
+    names = list(grid.feature_names)
+    if idx.size == 0 or n_feat == 0:
+        return sparse.csr_matrix((n_pix, n_feat), dtype=np.float64), hit, names
+    V = grid.values.tocsr() if _is_sparse(grid.values) else sparse.csr_matrix(
+        np.asarray(grid.values, dtype=np.float64)
+    )
+    V_kept = V[keep]
+    P = _build_projection_csr(idx, counts, n_pix, agg)
+    res = (P @ V_kept).tocsr()
+    return res, hit, names
+
+
 def resample_to_msi(grid: ModalityGrid, ds, transform=None, *,
                     agg: str = "mean") -> tuple[np.ndarray, list]:
-    """Map the modality grid onto the MSI pixel grid.
+    """Resample ``grid`` onto ``ds``'s pixel grid via nearest-pixel binning.
 
-    Each modality location is moved into the MSI source frame by ``transform``
-    (modality -> MSI; ``None`` = same-grid identity), then assigned to the **nearest**
-    MSI pixel (using ``ds.pixel_size_um`` for the pixel pitch when available, else
-    unit spacing). Locations farther than half a pixel pitch from any pixel are
-    dropped (they fall off the grid). ``agg`` (``mean`` | ``sum`` | ``max``)
-    aggregates the locations that land in the same pixel.
-
-    Binning happens in the pre-rotation pixel frame
-    (:meth:`MSIDataset._pixel_rows_cols` / ``feature_matrix`` order), so the result
+    Modality locations are mapped through ``transform`` into the MSI coordinate
+    frame, then each location is assigned to its nearest MSI pixel centroid if it
+    lies within half a pixel pitch. Multiple locations landing in the same pixel are
+    aggregated by ``agg`` (``"mean"`` / ``"sum"`` / ``"max"``). The returned matrix
     is aligned to the dataset's **pixel order** and is independent of
     ``ds.orientation`` — display rotation is applied only by ``ds.to_image``, never
     inside the binning.
@@ -517,50 +580,67 @@ def resample_to_msi(grid: ModalityGrid, ds, transform=None, *,
     """
     if agg not in ("mean", "sum", "max"):
         raise ValueError(f"agg must be mean/sum/max; got {agg!r}.")
-    centroids, pitch = _msi_pixel_centroids(ds)
-    n_pix = centroids.shape[0]
-    n_feat = grid.n_features
+    n_pix, n_feat, keep, idx, counts, hit = _resample_projection(grid, ds, transform)
+    names = list(grid.feature_names)
+    out = np.full((n_pix, n_feat), np.nan, dtype=np.float64)
+    if idx.size == 0 or n_feat == 0:
+        return out, names
 
-    src = _apply_transform(transform, grid.coords_um)    # modality -> MSI frame
-    # shift modality coords into the same offset frame as the centroids
-    coords = np.asarray(ds.coordinates, dtype=float)
-    x0, y0 = float(coords[:, 0].min()), float(coords[:, 1].min())
-    src_um = np.column_stack([(src[:, 0] - x0) * pitch, (src[:, 1] - y0) * pitch])
+    is_sp = _is_sparse(grid.values)
+    hit_idx = np.flatnonzero(hit)
+    n_hit = hit_idx.size
 
-    out = np.full((n_pix, n_feat), np.nan, dtype=float)
-    if n_pix == 0 or grid.n_loc == 0:
-        return out, list(grid.feature_names)
-
-    # Nearest MSI pixel per modality location via a KD-tree (scipy, core).
-    from scipy.spatial import cKDTree
-
-    tree = cKDTree(centroids)
-    dist, idx = tree.query(src_um, k=1)
-    # keep only locations within half a pixel pitch of a centroid (on-grid)
-    keep = dist <= (pitch / 2.0 + 1e-9)
-    idx = idx[keep]
-    dense = _as_dense(grid.values)[keep]
-    if idx.size == 0:
-        return out, list(grid.feature_names)
-
-    sums = np.zeros((n_pix, n_feat), dtype=float)
-    counts = np.zeros(n_pix, dtype=float)
-    np.add.at(counts, idx, 1.0)
     if agg == "max":
-        maxv = np.full((n_pix, n_feat), -np.inf, dtype=float)
-        for loc, pix in enumerate(idx):
-            np.maximum(maxv[pix], dense[loc], out=maxv[pix])
-        hit = counts > 0
-        out[hit] = maxv[hit]
-        return out, list(grid.feature_names)
+        order = np.argsort(idx, kind="mergesort")
+        idx_sorted = idx[order]
+        unique_pix, group_starts = np.unique(idx_sorted, return_index=True)
+        # Chunk over features to avoid materializing a full dense copy.
+        chunk_cols = max(1, (8 * 1024 * 1024) // max(idx.size * 8, 1))
+        if is_sp:
+            V_csc = grid.values.tocsc()[keep, :]
+            for j0 in range(0, n_feat, chunk_cols):
+                j1 = min(j0 + chunk_cols, n_feat)
+                block = np.asarray(V_csc[:, j0:j1].toarray(), dtype=np.float64)
+                out[unique_pix, j0:j1] = np.maximum.reduceat(
+                    block[order], group_starts, axis=0
+                )
+        else:
+            V_arr = np.asarray(grid.values, dtype=np.float64)
+            V_kept = V_arr if keep.all() else V_arr[keep]
+            for j0 in range(0, n_feat, chunk_cols):
+                j1 = min(j0 + chunk_cols, n_feat)
+                out[unique_pix, j0:j1] = np.maximum.reduceat(
+                    V_kept[order, j0:j1], group_starts, axis=0
+                )
+        return out, names
 
-    np.add.at(sums, idx, dense)
-    hit = counts > 0
-    if agg == "sum":
-        out[hit] = sums[hit]
-    else:                                                # mean
-        out[hit] = sums[hit] / counts[hit][:, None]
-    return out, list(grid.feature_names)
+    # sum / mean via sparse projection matrix (avoids full dense intermediate buffers
+    # and slow np.add.at loops).
+    if is_sp:
+        V_kept = grid.values.tocsr()[keep]
+        P = _build_projection_csr(idx, counts, n_pix, agg)
+        res = (P @ V_kept).tocoo()
+        out[hit] = 0.0
+        if res.nnz:
+            out[res.row, res.col] = res.data
+        return out, names
+
+    # Dense input: map onto compact hit-pixel rows in column chunks via sparse P_hit.
+    V_arr = np.asarray(grid.values, dtype=np.float64)
+    V_kept = V_arr if keep.all() else V_arr[keep]
+    # Compact row indices 0..n_hit-1 for hit pixels
+    pix_to_compact = np.empty(n_pix, dtype=np.intp)
+    pix_to_compact[hit_idx] = np.arange(n_hit, dtype=np.intp)
+    compact_idx = pix_to_compact[idx]
+    P_hit = _build_projection_csr(compact_idx, counts[hit_idx], n_hit, agg)
+    chunk_cols = max(1, (8 * 1024 * 1024) // max(n_hit * 8, 1))
+    if n_feat <= chunk_cols:
+        out[hit_idx] = P_hit @ V_kept
+    else:
+        for j0 in range(0, n_feat, chunk_cols):
+            j1 = min(j0 + chunk_cols, n_feat)
+            out[hit_idx, j0:j1] = P_hit @ V_kept[:, j0:j1]
+    return out, names
 
 
 # --------------------------------------------------------------------------- #
@@ -649,11 +729,46 @@ def cross_modality_correlation(ds, peaks, grid: ModalityGrid, *, transform=None,
     doi:10.1080/14786440109462720; Spearman (1904) doi:10.2307/1412159.
     """
     Xmsi = spatial.feature_matrix(ds, peaks, tol_ppm=tol_ppm, norm=norm)   # (n_pix, n_peaks)
-    Xmod, feat_names = resample_to_msi(grid, ds, transform=transform)      # (n_pix, n_feat)
 
     if mask is None:
         mask = spatial._foreground_mask(ds)
     m = np.ones(Xmsi.shape[0], dtype=bool) if mask is None else np.asarray(mask, bool)
+
+    if _is_sparse(grid.values):
+        Xmod_sp, hit, feat_names = _resample_to_msi_sparse(grid, ds, transform=transform)
+        valid = m & hit
+        if Xmod_sp.nnz and not np.isfinite(Xmod_sp.data).all():
+            bad_rows = np.unique(Xmod_sp.tocoo().row[~np.isfinite(Xmod_sp.data)])
+            valid[bad_rows] = False
+        n_valid = int(valid.sum())
+        if n_valid < int(min_pixels):
+            raise ValueError(
+                f"only {n_valid} shared pixels overlap the modality grid "
+                f"(need >= {min_pixels}); check the transform / grid alignment."
+            )
+        A = Xmsi[valid]
+        B_sp = Xmod_sp[valid].tocsc()
+        if method == "spearman":
+            Za = _standardize(_rankdata_cols(A))
+        elif method == "pearson":
+            Za = _standardize(A)
+        else:
+            raise ValueError(f"method must be pearson/spearman; got {method!r}.")
+        n_feat = B_sp.shape[1]
+        R = np.empty((A.shape[1], n_feat), dtype=np.float64)
+        chunk_cols = max(1, (8 * 1024 * 1024) // max(n_valid * 8, 1))
+        for j0 in range(0, n_feat, chunk_cols):
+            j1 = min(j0 + chunk_cols, n_feat)
+            B_blk = np.asarray(B_sp[:, j0:j1].toarray(), dtype=np.float64)
+            if method == "spearman":
+                B_blk = _rankdata_cols(B_blk)
+            R[:, j0:j1] = Za.T @ _standardize(B_blk)
+        pk = np.asarray([float(p["mz"]) if isinstance(p, dict) else float(p) for p in peaks],
+                        dtype=float)
+        return CrossCorr(matrix=R, peaks=pk, feature_names=list(feat_names),
+                         n_pixels=n_valid, method=method)
+
+    Xmod, feat_names = resample_to_msi(grid, ds, transform=transform)      # (n_pix, n_feat)
     # shared = in-mask AND every modality feature present (non-NaN) at that pixel
     valid = m & np.all(np.isfinite(Xmod), axis=1)
     if int(valid.sum()) < int(min_pixels):
@@ -846,19 +961,33 @@ def cross_region_comparison(ds, peaks, grid: ModalityGrid, region_masks: dict, *
         raise ValueError("cross-region comparison needs at least two non-empty regions")
 
     Xmsi = spatial.feature_matrix(ds, peaks, tol_ppm=tol_ppm, norm=norm)
-    Xmod, feat_names = resample_to_msi(grid, ds, transform=transform)
-
     msi_fps = []
     mod_fps = []
-    for nm in names:
-        mk = np.asarray(region_masks[nm], bool)
-        msi_fps.append(Xmsi[mk].mean(axis=0))
-        sub = Xmod[mk]
-        ok = np.all(np.isfinite(sub), axis=1)
-        if ok.any():
-            mod_fps.append(sub[ok].mean(axis=0))
-        else:                                            # no modality coverage in region
-            mod_fps.append(np.full(Xmod.shape[1], np.nan))
+    if _is_sparse(grid.values):
+        Xmod_sp, hit, feat_names = _resample_to_msi_sparse(grid, ds, transform=transform)
+        valid_rows = hit.copy()
+        if Xmod_sp.nnz and not np.isfinite(Xmod_sp.data).all():
+            bad_rows = np.unique(Xmod_sp.tocoo().row[~np.isfinite(Xmod_sp.data)])
+            valid_rows[bad_rows] = False
+        for nm in names:
+            mk = np.asarray(region_masks[nm], bool)
+            msi_fps.append(Xmsi[mk].mean(axis=0))
+            ok = mk & valid_rows
+            if ok.any():
+                mod_fps.append(np.asarray(Xmod_sp[ok].mean(axis=0), dtype=np.float64).ravel())
+            else:
+                mod_fps.append(np.full(Xmod_sp.shape[1], np.nan))
+    else:
+        Xmod, feat_names = resample_to_msi(grid, ds, transform=transform)
+        for nm in names:
+            mk = np.asarray(region_masks[nm], bool)
+            msi_fps.append(Xmsi[mk].mean(axis=0))
+            sub = Xmod[mk]
+            ok = np.all(np.isfinite(sub), axis=1)
+            if ok.any():
+                mod_fps.append(sub[ok].mean(axis=0))
+            else:                                        # no modality coverage in region
+                mod_fps.append(np.full(Xmod.shape[1], np.nan))
     msi_fps = np.vstack(msi_fps)
     mod_fps = np.vstack(mod_fps)
 

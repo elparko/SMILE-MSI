@@ -409,3 +409,43 @@ def test_real_loader_imzml_translation_stack(tmp_path, monkeypatch):
     assert vol.shape[0] == 2
     assert vol.shape[1:] == (32, 40)         # (H, W) in display coords
     loader.close()
+
+
+def test_warp_to_grid_numba_and_scipy_match_reference():
+    """Numba parallel warp kernel and SciPy fallback match registration.warp_image
+    to machine precision, including NaN no-data, boundaries, and projective matrices."""
+    from smile_msi import registration
+
+    rng = np.random.default_rng(7)
+    img = rng.random((48, 64))
+    img[5:12, 10:20] = np.nan
+    img[0, 0] = np.nan
+
+    ang = np.deg2rad(15.0)
+    M_aff = np.array([
+        [1.05 * np.cos(ang), -1.05 * np.sin(ang), 4.25],
+        [1.05 * np.sin(ang),  1.05 * np.cos(ang), -3.5],
+        [0.0, 0.0, 1.0],
+    ])
+    M_proj = M_aff.copy()
+    M_proj[2, 0] = 1e-4
+    M_proj[2, 1] = -2e-4
+
+    for M in (np.eye(3), M_aff, M_proj):
+        out_hw = (52, 60)
+        res = registration.RegistrationResult(kind="affine", matrix=M)
+        filled = np.where(np.isfinite(img), img, 0.0)
+        valid = np.isfinite(img).astype(float)
+        ref = np.where(
+            registration.warp_image(res, valid, out_hw, order=1, cval=0.0) > 0.5,
+            registration.warp_image(res, filled, out_hw, order=1, cval=0.0),
+            np.nan,
+        )
+        got_fast = v3d._warp_to_grid(img, M, out_hw)
+        got_scipy = v3d._warp_to_grid_scipy(
+            np.ascontiguousarray(img, dtype=np.float64),
+            np.ascontiguousarray(np.linalg.inv(M), dtype=np.float64),
+            out_hw[0], out_hw[1],
+        )
+        np.testing.assert_allclose(got_fast, ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(got_scipy, ref, rtol=1e-12, atol=1e-12, equal_nan=True)

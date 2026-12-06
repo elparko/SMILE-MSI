@@ -15,13 +15,55 @@ confidence in a candidate:
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from .constants import DEFAULT_TOL_PPM
 
 from .masses import ion_mz, ion_isotope_pattern, NEG_ADDUCTS, POS_ADDUCTS
 
+try:
+    from numba import njit as _njit
+    _HAS_NUMBA = True
+except ImportError:  # pragma: no cover - optional acceleration
+    _HAS_NUMBA = False
+
+    def _njit(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
+        return lambda fn: fn
+
 DELTA_C13 = 1.0033548   # 13C - 12C mass difference
+
+
+@_njit(nogil=True)
+def _pearson_1d_nb(a: np.ndarray, b: np.ndarray) -> float:
+    """Zero-allocation two-pass Pearson correlation in float64; returns 0.0 when
+    either vector is constant or empty."""
+    n = a.shape[0]
+    if n < 2 or b.shape[0] != n:
+        return 0.0
+    ma = 0.0
+    mb = 0.0
+    for i in range(n):
+        ma += a[i]
+        mb += b[i]
+    ma /= n
+    mb /= n
+    va = 0.0
+    vb = 0.0
+    cov = 0.0
+    for i in range(n):
+        da = a[i] - ma
+        db = b[i] - mb
+        va += da * da
+        vb += db * db
+        cov += da * db
+    if va <= 0.0 or vb <= 0.0:
+        return 0.0
+    r = cov / math.sqrt(va * vb)
+    return 0.0 if math.isnan(r) else r
 
 
 def theoretical_isotope_pattern(formula: dict, adduct: str, n_peaks: int = 3):
@@ -56,13 +98,20 @@ def _spatial_isotope_score(images, theo) -> float:
     poor candidates upward."""
     if len(images) < 2:
         return float("nan")
-    base = np.asarray(images[0], float)
-    if base.std() == 0:
+    base = np.ascontiguousarray(images[0], dtype=np.float64)
+    if not _HAS_NUMBA and base.std() == 0:
         return 0.0
+    if _HAS_NUMBA:
+        # Quick constant check without extra array allocation
+        b0 = base[0] if base.size else 0.0
+        if base.size < 2 or np.all(base == b0):
+            return 0.0
     cors, weights = [], []
     for k in range(1, len(images)):
-        img = np.asarray(images[k], float)
-        if img.std() == 0:
+        img = np.ascontiguousarray(images[k], dtype=np.float64)
+        if _HAS_NUMBA:
+            c = float(_pearson_1d_nb(base, img))
+        elif img.std() == 0:
             c = 0.0
         else:
             c = np.corrcoef(base, img)[0, 1]
@@ -85,8 +134,24 @@ def _iso_key(formula, adduct, mz, tol_ppm, norm):
     return (fk, adduct, round(float(mz), 4), round(float(tol_ppm), 3), norm)
 
 
+def _get_ion_vec(ds, mz: float, tol_ppm: float, norm: str, img_cache: dict | None):
+    """Fetch ``ds.ion_vector(mz, tol_ppm, norm)`` as a float64 array, reusing ``img_cache``
+    when provided (bounded to 4096 entries so RAM stays capped across target/decoy sweeps)."""
+    if img_cache is None:
+        return np.asarray(ds.ion_vector(mz, tol_ppm=tol_ppm, norm=norm), float)
+    ik = (round(float(mz), 6), round(float(tol_ppm), 3), norm)
+    hit = img_cache.get(ik)
+    if hit is not None:
+        return hit
+    vec = np.asarray(ds.ion_vector(mz, tol_ppm=tol_ppm, norm=norm), float)
+    if len(img_cache) >= 4096:
+        img_cache.pop(next(iter(img_cache)))
+    img_cache[ik] = vec
+    return vec
+
+
 def isotope_scores(ds, pattern, tol_ppm: float = DEFAULT_TOL_PPM, norm: str = "tic",
-                   *, cache=None, key=None) -> dict:
+                   *, cache=None, key=None, img_cache=None) -> dict:
     """METASPACE-style isotope evidence for a theoretical ``pattern`` = ``[(mz, rel), ...]``.
 
     Pulls the M, M+1, M+2 ion images from the data and returns
@@ -100,8 +165,10 @@ def isotope_scores(ds, pattern, tol_ppm: float = DEFAULT_TOL_PPM, norm: str = "t
 
     ``cache``/``key`` are an optional, opt-in memo (a plain dict + an :func:`_iso_key`
     tuple): when both are given and the key is present, the stored result dict is
-    returned without re-pulling the isotopologue ion images. ``cache=None`` (default)
-    reproduces the uncached behaviour exactly, so every standalone caller is untouched.
+    returned without re-pulling the isotopologue ion images. ``img_cache`` is an
+    optional per-m/z ion-vector cache shared across target/decoy loops. ``cache=None``
+    (default) reproduces the uncached behaviour exactly, so every standalone caller
+    is untouched.
     """
     if cache is not None and key is not None and key in cache:
         return cache[key]
@@ -110,8 +177,7 @@ def isotope_scores(ds, pattern, tol_ppm: float = DEFAULT_TOL_PPM, norm: str = "t
     if not pattern:
         return empty
     theo = [p[1] for p in pattern]
-    images = [np.asarray(ds.ion_vector(mz, tol_ppm=tol_ppm, norm=norm), float)
-              for mz, _ in pattern]
+    images = [_get_ion_vec(ds, mz, tol_ppm, norm, img_cache) for mz, _ in pattern]
     meas = np.array([img.sum() for img in images])
     spec = _spectral_isotope_score(theo, meas)
     spat = _spatial_isotope_score(images, theo)
@@ -166,7 +232,7 @@ def isotope_consistency(ds, mz: float, charge: int = 1, tol_ppm: float = 100.0,
 
 
 def corroborating_adducts(neutral_mass: float, mode: str, peak_mzs, tol_ppm: float = 20.0,
-                          lipid_class: str | None = None):
+                          lipid_class: str | None = None, *, sorted_peaks: bool = False):
     """Which chemically permitted adduct ions of a neutral mass are present among ``peak_mzs``.
 
     Returns the list of adduct names found (e.g. ``['[M-CH3]-', '[M+Cl]-']``); two or
@@ -178,7 +244,10 @@ def corroborating_adducts(neutral_mass: float, mode: str, peak_mzs, tol_ppm: flo
         adduct_charge,
     )
 
-    peak_mzs = np.asarray(peak_mzs, float)
+    arr = np.asarray(peak_mzs, float)
+    if not sorted_peaks and arr.size > 1:
+        arr = np.sort(arr)
+    n = arr.size
     adducts = NEG_ADDUCTS if mode == "negative" else POS_ADDUCTS
     blocked = _CLASS_ADDUCT_BLOCKLIST.get(_bare_class(lipid_class), ()) if lipid_class else ()
     found = []
@@ -193,8 +262,10 @@ def corroborating_adducts(neutral_mass: float, mode: str, peak_mzs, tol_ppm: flo
             continue
         target = ion_mz(neutral_mass, add)
         win = target * tol_ppm / 1e6
-        if np.any(np.abs(peak_mzs - target) <= win):
-            found.append(add)
+        if n:
+            lo = int(np.searchsorted(arr, target - win, side="left"))
+            if lo < n and arr[lo] <= target + win:
+                found.append(add)
     return found
 
 
@@ -214,18 +285,26 @@ def deisotope(peaks, charge: int = 1, tol_ppm: float = 20.0, max_iso: int = 2):
     """
     items = [(float(p["mz"]) if isinstance(p, dict) else float(p),
               float(p.get("intensity", 1.0)) if isinstance(p, dict) else 1.0) for p in peaks]
-    mzs = np.array([m for m, _ in items])
-    ints = np.array([v for _, v in items])
+    n_items = len(items)
+    if n_items == 0:
+        return [], np.zeros(0, dtype=bool)
+    mzs = np.array([m for m, _ in items], dtype=float)
+    ints = np.array([v for _, v in items], dtype=float)
+    order = np.argsort(mzs)
+    s_mzs = mzs[order]
+    s_ints = ints[order]
     step = DELTA_C13 / charge
-    is_iso = np.zeros(len(items), dtype=bool)
+    is_iso = np.zeros(n_items, dtype=bool)
     for i, (m, v) in enumerate(items):
         win = m * tol_ppm / 1e6
         for n in range(1, max_iso + 1):
-            cand = np.where(np.abs(mzs - (m - n * step)) <= win)[0]
-            if len(cand) and ints[cand].max() > v:
+            target = m - n * step
+            lo = int(np.searchsorted(s_mzs, target - win, side="left"))
+            hi = int(np.searchsorted(s_mzs, target + win, side="right"))
+            if hi > lo and s_ints[lo:hi].max() > v:
                 is_iso[i] = True
                 break
-    mono = [peaks[i] for i in range(len(peaks)) if not is_iso[i]]
+    mono = [peaks[i] for i in range(n_items) if not is_iso[i]]
     return mono, is_iso
 
 

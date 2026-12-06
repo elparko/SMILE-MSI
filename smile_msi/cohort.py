@@ -493,6 +493,33 @@ def missing_source_samples(samples) -> list:
     return out
 
 
+# --------------------------------------------------------------------------- #
+# Session JSON mtime cache — avoids re-parsing multi-MB session files once per
+# region when a cohort has many region-samples from the same slide.
+# --------------------------------------------------------------------------- #
+_SESSION_CACHE_MAX = 128
+_SESSION_CACHE: dict[str, tuple[tuple[int, int, int], dict]] = {}
+
+
+def _load_session_cached(path: str) -> dict:
+    """Load a managed session JSON, reusing the parsed dict while the file's
+    ``(st_mtime_ns, st_size, st_ino)`` is unchanged. Falls back to a direct
+    :func:`session.load_session` call if ``os.stat`` fails (e.g. missing path or mocked loader)."""
+    try:
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return session.load_session(path)
+    hit = _SESSION_CACHE.get(path)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    data = session.load_session(path)
+    if len(_SESSION_CACHE) >= _SESSION_CACHE_MAX:
+        _SESSION_CACHE.pop(next(iter(_SESSION_CACHE)))
+    _SESSION_CACHE[path] = (sig, data)
+    return data
+
+
 def sample_load_problem(ref) -> str | None:
     """``None`` if ``ref`` can load for a pooled embedding, else a short reason — mirrors
     :meth:`SectionLoader.load`'s checks so a caller can pre-flight a run and say *which*
@@ -513,7 +540,7 @@ def sample_load_problem(ref) -> str | None:
         if not sp or not os.path.exists(sp):
             return "region's session file not found on this machine"
         try:
-            data = session.load_session(sp)
+            data = _load_session_cached(sp)
         except (OSError, ValueError):
             return "region's session file is unreadable"
         if region_pixels(data, region).size == 0:
@@ -586,6 +613,7 @@ def _rewrite_session_source(session_path: str, new_source: str) -> bool:
         data = session.load_session(session_path)
         data["source"] = new_source
         session.save_session(session_path, data)
+        _SESSION_CACHE.pop(session_path, None)
     except (OSError, ValueError):
         return False
     return True
@@ -771,7 +799,7 @@ def consensus_targets(refs, tol_ppm: float = CONSENSUS_TOL_PPM, min_prevalence: 
     for si, r in enumerate(refs):
         if r.session_path not in cache:
             try:
-                cache[r.session_path] = session.load_session(r.session_path)
+                cache[r.session_path] = _load_session_cached(r.session_path)
             except (OSError, json.JSONDecodeError, ValueError):
                 cache[r.session_path] = None
         data = cache[r.session_path]
@@ -830,7 +858,7 @@ def features_present(refs, targets, tol_ppm: float = 20.0, *, value: str = "rel_
     for r in refs:
         if r.session_path not in cache:
             try:
-                cache[r.session_path] = session.load_session(r.session_path)
+                cache[r.session_path] = _load_session_cached(r.session_path)
             except (OSError, json.JSONDecodeError, ValueError):
                 cache[r.session_path] = None
         data = cache[r.session_path]
@@ -910,7 +938,7 @@ def batch_feature_table(refs, targets, tol_ppm: float = 20.0, value: str = "rel_
     for r in refs:
         if r.session_path not in cache:
             try:
-                cache[r.session_path] = session.load_session(r.session_path)
+                cache[r.session_path] = _load_session_cached(r.session_path)
             except (OSError, json.JSONDecodeError, ValueError):
                 cache[r.session_path] = None
         data = cache[r.session_path]
@@ -1124,21 +1152,20 @@ def group_comparison(table, group_a: str, group_b: str, method: str = "mwu",
     groups' nonzero intensities, :func:`smile_msi.spatial._fold_tau`) so two near-noise means
     read as ``log2 FC ≈ 0`` instead of a spurious ratio (KNOWN_ISSUES artifact #2), matching
     the per-slide fold metrics rather than a fixed tiny epsilon."""
+    import warnings
     import pandas as pd
-    from scipy.stats import mannwhitneyu, ttest_ind, ttest_rel, wilcoxon
+    from scipy.stats import mannwhitneyu, t as t_dist, wilcoxon
 
     from .spatial import _bh_fdr, _fold_tau
 
     m = (method or "mwu").lower()
     if paired:
         if m in ("mwu", "mannwhitney", "mann-whitney", "rank", "wilcoxon", "signed-rank"):
-            def test(a, b):
-                return wilcoxon(a, b, zero_method="wilcox")[1]
+            kind = "wilcoxon"
             test_name = "Wilcoxon signed-rank (paired)"
         elif m in ("welch", "student", "pooled", "t", "ttest", "t-test", "paired-t",
                    "ttest_rel", "rel"):
-            def test(a, b):
-                return ttest_rel(a, b).pvalue
+            kind = "paired_t"
             test_name = "Paired t-test"
         else:
             raise ValueError(f"unknown paired method {method!r}; use 'wilcoxon' or 'paired-t'")
@@ -1146,23 +1173,14 @@ def group_comparison(table, group_a: str, group_b: str, method: str = "mwu",
             raise ValueError("paired=True requires pair_by=<metadata key> to match samples "
                              "across the two groups")
     elif m in ("mwu", "mannwhitney", "mann-whitney", "rank"):
-        def test(a, b):
-            # When every observation across both groups is tied (a constant, detected
-            # feature with no between-group difference), the U-statistic's variance is 0.
-            # scipy's normal approximation returns p=1.0 on some versions but NaN on newer
-            # ones (≥1.16) — and a NaN here flips the feature to "untestable" (see the
-            # np.isfinite gate below), silently changing n_testable on a dependency bump.
-            # There is no evidence of a location shift, so report 1.0 deterministically.
-            a = np.asarray(a, dtype=float)
-            b = np.asarray(b, dtype=float)
-            if a.size and b.size and np.ptp(np.concatenate([a, b])) == 0.0:
-                return 1.0
-            return mannwhitneyu(a, b, alternative="two-sided")[1]
+        kind = "mwu"
         test_name = "Mann-Whitney U"
     elif m in ("welch", "t", "ttest", "t-test"):
-        test, test_name = lambda a, b: ttest_ind(a, b, equal_var=False).pvalue, "Welch's t-test"
+        kind = "welch"
+        test_name = "Welch's t-test"
     elif m in ("student", "pooled", "ttest_equal"):
-        test, test_name = lambda a, b: ttest_ind(a, b, equal_var=True).pvalue, "Student's t-test"
+        kind = "student"
+        test_name = "Student's t-test"
     else:
         raise ValueError(f"unknown method {method!r}; use 'mwu', 'welch', or 'student'")
     min_n = max(2, int(min_per_group))
@@ -1170,97 +1188,226 @@ def group_comparison(table, group_a: str, group_b: str, method: str = "mwu",
     feat_cols = [c for c in table.columns if c != "group"]
     targets = table.attrs.get("targets") or targets_from_columns(feat_cols)
     _check_feature_columns(feat_cols, targets)
-    A = table[table["group"] == group_a]
-    B = table[table["group"] == group_b]
+    n_feat = len(feat_cols)
+
+    # Extract raw NumPy blocks ONCE (never iterate DataFrame[col], which deep-copies
+    # DataFrame.attrs on every column access in pandas).
+    group_vals = table["group"].to_numpy()
+    mask_a = group_vals == group_a
+    mask_b = group_vals == group_b
+    M_all = (table[feat_cols].to_numpy(dtype=float)
+             if n_feat else np.empty((len(table), 0), dtype=float))
+    XA = M_all[mask_a]
+    XB = M_all[mask_b]
+    n_a_total, n_b_total = int(XA.shape[0]), int(XB.shape[0])
+    n_compared = n_a_total + n_b_total                   # cohort samples in this A-vs-B contrast
+
     # Data-scaled fold pseudocount over the two groups' feature block (one source shared with
     # the per-slide fold metrics), NaN/zero-safe. Empty block → 1.0.
-    tau = _fold_tau(pd.concat([A, B])[feat_cols].to_numpy(dtype=float)) if feat_cols else 1.0
+    tau = _fold_tau(np.vstack([XA, XB])) if n_feat else 1.0
 
-    # For a paired design, precompute each group's {pair_key: row_label}. First occurrence of a
-    # key in a group wins; a key repeated within one group is ambiguous (counted for a warning).
-    a_map = b_map = None
+    # Cross-sample reproducibility: in how many of the compared samples is this ion actually
+    # detected (value > 0)? Independent of paired/unpaired and of missing='nan'/'zero' fill.
+    det_arr = (np.sum(XA > 0, axis=0) + np.sum(XB > 0, axis=0)).astype(int)
+    prev_arr = (det_arr / float(n_compared)) if n_compared else np.full(n_feat, np.nan)
+
+    p_arr = np.full(n_feat, np.nan, dtype=float)
+    fc_arr = np.full(n_feat, np.nan, dtype=float)
+
     ambiguous_pairs = 0
+    shared_keys: list[str] = []
     if paired:
         key_by_label = _pair_keys(table, pair_by)
-        a_map, b_map = {}, {}
-        for dst, sub in ((a_map, A), (b_map, B)):
-            for lbl in sub.index:
-                k = key_by_label.get(lbl, "")
+        idx_arr = table.index.to_numpy()
+        a_pos_map: dict[str, int] = {}
+        b_pos_map: dict[str, int] = {}
+        for dst, mask in ((a_pos_map, mask_a), (b_pos_map, mask_b)):
+            for pos in np.flatnonzero(mask):
+                k = key_by_label.get(idx_arr[pos], "")
                 if not k:
                     continue
                 if k in dst:
                     ambiguous_pairs += 1
                     continue
-                dst[k] = lbl
-        shared_keys = [k for k in a_map if k in b_map]
-
-    n_compared = int(len(A) + len(B))                    # cohort samples in this A-vs-B contrast
-    mz_l, nA_l, nB_l, mA_l, mB_l, fc_l, p_l, tested_l, prev_l, det_l = (
-        [], [], [], [], [], [], [], [], [], [])
-    for t, c in zip(targets, feat_cols):
-        fc, p, is_tested = np.nan, np.nan, False
-        # Cross-sample reproducibility: in how many of the compared samples is this ion actually
-        # detected (value > 0)? A NaN/zero cell is "below detection". Counted over the raw group
-        # columns so it's independent of paired/unpaired and of the missing='nan'/'zero' fill —
-        # an orthogonal trust axis: a biomarker seen in 10/11 samples is far more credible than a
-        # significant hit riding on 2 detections.
-        col_a = A[c].to_numpy(dtype=float); col_b = B[c].to_numpy(dtype=float)
-        det = int((col_a > 0).sum() + (col_b > 0).sum())
-        prev = (det / n_compared) if n_compared else np.nan
-        if paired:
-            av, bv = [], []
-            for k in shared_keys:
-                x = float(A.at[a_map[k], c]); y = float(B.at[b_map[k], c])
-                if np.isnan(x) or np.isnan(y):
-                    continue
-                av.append(x); bv.append(y)
-            a = np.asarray(av, dtype=float); b = np.asarray(bv, dtype=float)
-            mA = float(a.mean()) if a.size else np.nan
-            mB = float(b.mean()) if b.size else np.nan
-            if a.size >= min_n:
-                fc = float(np.mean(np.log2((b + tau) / (a + tau))))
-                # A flat feature has zero within-pair difference everywhere. scipy's Wilcoxon
-                # returns p=1.0 (not a raise) for that degenerate case; running it would count
-                # the feature as "tested" and pad the BH denominator, so gate on real signal.
-                if np.any(a != b):
-                    try:
-                        p = float(test(a, b))
-                    except ValueError:               # all retained diffs zero → undefined
-                        p = np.nan
-                    if not np.isfinite(p):
-                        p = np.nan
-                    is_tested = bool(np.isfinite(p))
+                dst[k] = int(pos)
+        shared_keys = [k for k in a_pos_map if k in b_pos_map]
+        if shared_keys:
+            a_idx = np.array([a_pos_map[k] for k in shared_keys], dtype=int)
+            b_idx = np.array([b_pos_map[k] for k in shared_keys], dtype=int)
+            PA = M_all[a_idx]                            # (n_pairs, n_feat)
+            PB = M_all[b_idx]                            # (n_pairs, n_feat)
         else:
-            a = A[c].to_numpy(dtype=float); a = a[~np.isnan(a)]
-            b = B[c].to_numpy(dtype=float); b = b[~np.isnan(b)]
-            mA = float(a.mean()) if a.size else np.nan
-            mB = float(b.mean()) if b.size else np.nan
-            if a.size >= min_n and b.size >= min_n:
-                fc = float(np.log2((mB + tau) / (mA + tau)))
-                try:
-                    p = float(test(a, b))
-                except ValueError:                   # all-equal / degenerate column
-                    p = np.nan
-                if not np.isfinite(p):               # zero-variance / undefined → untestable
-                    p = np.nan
-                is_tested = bool(np.isfinite(p))
-        mz_l.append(float(t)); nA_l.append(int(a.size)); nB_l.append(int(b.size))
-        mA_l.append(mA); mB_l.append(mB); fc_l.append(fc); p_l.append(p); tested_l.append(is_tested)
-        prev_l.append(prev); det_l.append(det)
-    p_arr = np.array(p_l, dtype=float)
-    tested = np.array(tested_l, dtype=bool)
+            PA = np.empty((0, n_feat), dtype=float)
+            PB = np.empty((0, n_feat), dtype=float)
+
+        both = (~np.isnan(PA)) & (~np.isnan(PB))
+        n_pair = both.sum(axis=0).astype(int)
+        nA_arr = n_pair
+        nB_arr = n_pair
+        PA_m = np.where(both, PA, 0.0)
+        PB_m = np.where(both, PB, 0.0)
+        mA_arr = np.where(n_pair > 0, PA_m.sum(axis=0) / np.maximum(n_pair, 1), np.nan)
+        mB_arr = np.where(n_pair > 0, PB_m.sum(axis=0) / np.maximum(n_pair, 1), np.nan)
+
+        eligible = n_pair >= min_n
+        if eligible.any():
+            eidx = np.flatnonzero(eligible)
+            b_e = both[:, eidx]
+            pa_e, pb_e = PA[:, eidx], PB[:, eidx]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                lr = np.where(b_e, np.log2((pb_e + tau) / (pa_e + tau)), 0.0)
+            fc_arr[eidx] = lr.sum(axis=0) / n_pair[eidx]
+            # A flat feature has zero within-pair difference everywhere. Gate on real signal
+            # so Wilcoxon's p=1.0 doesn't count it as tested and pad the BH denominator.
+            has_diff = np.any(b_e & (pa_e != pb_e), axis=0)
+            run_idx = eidx[has_diff]
+            if run_idx.size:
+                if kind == "paired_t":
+                    b_r = both[:, run_idx]
+                    d_r = np.where(b_r, PA[:, run_idx] - PB[:, run_idx], 0.0)
+                    nr = n_pair[run_idx].astype(float)
+                    md = d_r.sum(axis=0) / nr
+                    ss = np.sum(np.where(b_r, (d_r - md[None, :]) ** 2, 0.0), axis=0)
+                    vd = ss / (nr - 1.0)
+                    p_sub = np.full(run_idx.size, np.nan, dtype=float)
+                    pos_v = vd > 0.0
+                    if pos_v.any():
+                        tv = md[pos_v] / np.sqrt(vd[pos_v] / nr[pos_v])
+                        p_sub[pos_v] = 2.0 * t_dist.sf(np.abs(tv), nr[pos_v] - 1.0)
+                    zero_v_nz = (~pos_v) & (md != 0.0)
+                    p_sub[zero_v_nz] = 0.0
+                    p_arr[run_idx] = p_sub
+                else:
+                    for j in run_idx:
+                        m_j = both[:, j]
+                        try:
+                            pv = float(wilcoxon(PA[m_j, j], PB[m_j, j],
+                                                zero_method="wilcox")[1])
+                        except ValueError:
+                            pv = np.nan
+                        if np.isfinite(pv):
+                            p_arr[j] = pv
+    else:
+        fin_a = ~np.isnan(XA)
+        fin_b = ~np.isnan(XB)
+        nA_arr = fin_a.sum(axis=0).astype(int)
+        nB_arr = fin_b.sum(axis=0).astype(int)
+        XA_z = np.where(fin_a, XA, 0.0)
+        XB_z = np.where(fin_b, XB, 0.0)
+        mA_arr = np.where(nA_arr > 0, XA_z.sum(axis=0) / np.maximum(nA_arr, 1), np.nan)
+        mB_arr = np.where(nB_arr > 0, XB_z.sum(axis=0) / np.maximum(nB_arr, 1), np.nan)
+
+        eligible = (nA_arr >= min_n) & (nB_arr >= min_n)
+        if eligible.any():
+            eidx = np.flatnonzero(eligible)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                fc_arr[eidx] = np.log2((mB_arr[eidx] + tau) / (mA_arr[eidx] + tau))
+            if kind in ("welch", "student"):
+                fa = fin_a[:, eidx]
+                fb = fin_b[:, eidx]
+                na_f = nA_arr[eidx].astype(float)
+                nb_f = nB_arr[eidx].astype(float)
+                ma_e = mA_arr[eidx]
+                mb_e = mB_arr[eidx]
+                ssa = np.sum(np.where(fa, (XA_z[:, eidx] - ma_e[None, :]) ** 2, 0.0), axis=0)
+                ssb = np.sum(np.where(fb, (XB_z[:, eidx] - mb_e[None, :]) ** 2, 0.0), axis=0)
+                va = ssa / (na_f - 1.0)
+                vb = ssb / (nb_f - 1.0)
+                diff = ma_e - mb_e
+                p_sub = np.full(eidx.size, np.nan, dtype=float)
+                if kind == "welch":
+                    sa2 = va / na_f
+                    sb2 = vb / nb_f
+                    se2 = sa2 + sb2
+                    pos = se2 > 0.0
+                    if pos.any():
+                        df_w = (se2[pos] ** 2) / (
+                            (sa2[pos] ** 2) / (na_f[pos] - 1.0)
+                            + (sb2[pos] ** 2) / (nb_f[pos] - 1.0))
+                        tv = diff[pos] / np.sqrt(se2[pos])
+                        p_sub[pos] = 2.0 * t_dist.sf(np.abs(tv), df_w)
+                    p_sub[(~pos) & (diff != 0.0)] = 0.0
+                else:
+                    df_s = na_f + nb_f - 2.0
+                    sp2 = (ssa + ssb) / df_s
+                    se2 = sp2 * (1.0 / na_f + 1.0 / nb_f)
+                    pos = se2 > 0.0
+                    if pos.any():
+                        tv = diff[pos] / np.sqrt(se2[pos])
+                        p_sub[pos] = 2.0 * t_dist.sf(np.abs(tv), df_s[pos])
+                    p_sub[(~pos) & (diff != 0.0)] = 0.0
+                p_arr[eidx] = p_sub
+            else:
+                # Mann-Whitney U: split complete (no-NaN) columns from incomplete columns, and
+                # for small n (<=8 per group) separate untied (exact) vs tied (asymptotic) so
+                # one tied column never forces untied columns off scipy's exact branch.
+                complete = (nA_arr[eidx] == n_a_total) & (nB_arr[eidx] == n_b_total)
+                comp_idx = eidx[complete]
+                if comp_idx.size:
+                    xa_c = XA[:, comp_idx]
+                    xb_c = XB[:, comp_idx]
+                    both_c = np.vstack([xa_c, xb_c])
+                    const = np.ptp(both_c, axis=0) == 0.0
+                    p_arr[comp_idx[const]] = 1.0
+                    nonconst = comp_idx[~const]
+                    if nonconst.size:
+                        xa_nc = XA[:, nonconst]
+                        xb_nc = XB[:, nonconst]
+                        if n_a_total <= 8 and n_b_total <= 8:
+                            sorted_ab = np.sort(np.vstack([xa_nc, xb_nc]), axis=0)
+                            has_ties = np.any(np.diff(sorted_ab, axis=0) == 0.0, axis=0)
+                            untied = nonconst[~has_ties]
+                            tied = nonconst[has_ties]
+                            if untied.size:
+                                with warnings.catch_warnings():
+                                    warnings.simplefilter("ignore")
+                                    pv = mannwhitneyu(XA[:, untied], XB[:, untied], axis=0,
+                                                      alternative="two-sided",
+                                                      method="exact").pvalue
+                                p_arr[untied] = np.where(np.isfinite(pv), pv, np.nan)
+                            if tied.size:
+                                with warnings.catch_warnings():
+                                    warnings.simplefilter("ignore")
+                                    pv = mannwhitneyu(XA[:, tied], XB[:, tied], axis=0,
+                                                      alternative="two-sided",
+                                                      method="asymptotic").pvalue
+                                p_arr[tied] = np.where(np.isfinite(pv), pv, np.nan)
+                        else:
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore")
+                                pv = mannwhitneyu(xa_nc, xb_nc, axis=0,
+                                                  alternative="two-sided",
+                                                  method="asymptotic").pvalue
+                            p_arr[nonconst] = np.where(np.isfinite(pv), pv, np.nan)
+                incomp_idx = eidx[~complete]
+                for j in incomp_idx:
+                    a = XA[fin_a[:, j], j]
+                    b = XB[fin_b[:, j], j]
+                    if np.ptp(np.concatenate([a, b])) == 0.0:
+                        p_arr[j] = 1.0
+                    else:
+                        try:
+                            pv = float(mannwhitneyu(a, b, alternative="two-sided")[1])
+                        except ValueError:
+                            pv = np.nan
+                        if np.isfinite(pv):
+                            p_arr[j] = pv
+
+    p_arr = np.where(np.isfinite(p_arr), p_arr, np.nan)
+    tested = np.isfinite(p_arr)
     q_arr = np.full(p_arr.shape, np.nan)
     if tested.any():
         q_arr[tested] = _bh_fdr(p_arr[tested])           # BH over tested features ONLY
-    df = pd.DataFrame({"mz": mz_l, "n_A": nA_l, "n_B": nB_l, "mean_A": mA_l, "mean_B": mB_l,
-                       "log2_fc": fc_l, "p_value": p_arr, "q_value": q_arr,
-                       "n_detected": det_l, "prevalence": prev_l})
+    df = pd.DataFrame({"mz": [float(t) for t in targets], "n_A": nA_arr, "n_B": nB_arr,
+                       "mean_A": mA_arr, "mean_B": mB_arr,
+                       "log2_fc": fc_arr, "p_value": p_arr, "q_value": q_arr,
+                       "n_detected": det_arr, "prevalence": prev_arr})
     df.attrs["a_label"], df.attrs["b_label"] = group_a, group_b
     df.attrs["test"] = test_name
     df.attrs["n_features"] = int(len(p_arr))
     df.attrs["n_testable"] = int(tested.sum())
     df.attrs["n_compared"] = n_compared
-    df.attrs["n_a_total"], df.attrs["n_b_total"] = int(len(A)), int(len(B))
+    df.attrs["n_a_total"], df.attrs["n_b_total"] = n_a_total, n_b_total
     df.attrs["paired"] = bool(paired)
     if paired:
         df.attrs["pair_by"] = pair_by
@@ -1272,11 +1419,11 @@ def group_comparison(table, group_a: str, group_b: str, method: str = "mwu",
         if paired:
             df.attrs["warning"] = (
                 f"No feature had ≥{min_n} complete pairs matched on '{pair_by}' between "
-                f"{group_a} (n={len(A)}) and {group_b} (n={len(B)}) — no valid paired test. "
+                f"{group_a} (n={n_a_total}) and {group_b} (n={n_b_total}) — no valid paired test. "
                 f"{len(shared_keys)} subject(s) present in both groups.")
         else:
             df.attrs["warning"] = (f"No feature had ≥{min_n} detections in both groups "
-                                   f"({group_a} n={len(A)} vs {group_b} n={len(B)}) — no valid test.")
+                                   f"({group_a} n={n_a_total} vs {group_b} n={n_b_total}) — no valid test.")
     return df.sort_values("p_value", kind="stable", na_position="last", ignore_index=True)
 
 
@@ -1399,7 +1546,7 @@ def _scope_rows_by_source(refs, sessions: dict | None = None):
         data = cache.get(sp)
         if data is None:
             try:
-                data = session.load_session(sp)
+                data = _load_session_cached(sp)
             except (OSError, json.JSONDecodeError, ValueError):
                 continue
             cache[sp] = data
@@ -1409,6 +1556,71 @@ def _scope_rows_by_source(refs, sessions: dict | None = None):
         acc.setdefault(src, []).append(pix)
     return {s: (np.unique(np.concatenate(v)) if isinstance(v, list) and v else None)
             for s, v in acc.items()}
+
+
+def _single_pass_extract_and_norm(ds, targets_arr: np.ndarray, extract_rows: np.ndarray,
+                                  stream_rows, norm: str, tol_ppm: float, reduce: str):
+    """Stream ``stream_rows`` from a lazy, unprimed :class:`MSIDataset` ONCE, computing BOTH
+    the per-pixel normalization factors over ``stream_rows`` AND the raw feature matrix for
+    ``extract_rows`` in a single I/O pass. Returns ``(row_to_pos, X_normed)``.
+
+    Avoids the double-pass cost of calling ``features_for_rows`` per region and then
+    ``norm_factors`` (which triggers a full-slide ``prime()`` pass over background pixels too).
+    Uses the exact same windowing and normalization math as :mod:`smile_msi.msi`."""
+    from .msi import _finalize_norm, _positive_median, _reduce_windows
+
+    extract_rows = np.asarray(extract_rows, dtype=int)
+    row_to_pos = {int(r): k for k, r in enumerate(extract_rows)}
+    p = targets_arr.size
+    X = np.zeros((extract_rows.size, p), dtype=np.float32)
+
+    win = ds._half_windows(targets_arr, tol_ppm)
+    lo, hi = targets_arr - win, targets_arr + win
+    shared = ds.store.shared_axis() if getattr(ds, "store", None) is not None else None
+    a0 = np.searchsorted(shared, lo, side="left") if shared is not None else None
+    b0 = np.searchsorted(shared, hi, side="right") if shared is not None else None
+    dense_p = p >= 256
+
+    if stream_rows is None:
+        n_stream = int(ds.n_pixels)
+        stream_iter = range(n_stream)
+        stream_pos = None
+    else:
+        stream_arr = np.asarray(stream_rows, dtype=int)
+        n_stream = int(stream_arr.size)
+        stream_iter = stream_arr
+        stream_pos = {int(r): k for k, r in enumerate(stream_arr)}
+
+    raw_facs = np.zeros(n_stream, dtype=float)
+    for i, mz, inten in ds._read_many(stream_iter):
+        idx_i = int(i)
+        si = idx_i if stream_pos is None else stream_pos.get(idx_i)
+        if si is not None:
+            raw_facs[si] = (float(np.sqrt(np.mean(inten * inten))) if norm == "rms"
+                            else _positive_median(inten) if norm == "median"
+                            else float(inten.sum()))
+        pos = row_to_pos.get(idx_i)
+        if pos is not None and p > 0:
+            if a0 is not None:
+                a, b = a0, b0
+            else:
+                a = np.searchsorted(mz, lo, side="left")
+                b = np.searchsorted(mz, hi, side="right")
+            if reduce != "max" and dense_p:
+                csum = np.concatenate(([0.0], np.cumsum(inten)))
+                sums = csum[b] - csum[a]
+                X[pos] = sums / np.maximum(b - a, 1) if reduce == "mean" else sums
+            else:
+                _reduce_windows(inten, a, b, reduce, X[pos])
+
+    facs_stream = _finalize_norm(raw_facs, float(getattr(ds, "tic_max_amp", 3.0)),
+                                 scale_from=raw_facs)
+    if stream_pos is None:
+        facs_ext = facs_stream[extract_rows]
+    else:
+        facs_ext = np.array([facs_stream[stream_pos[int(r)]] for r in extract_rows], dtype=float)
+    X_normed = X.astype(float) / facs_ext[:, None]
+    return row_to_pos, X_normed
 
 
 def pseudobulk_table(refs, targets, tol_ppm: float = DEFAULT_TOL_PPM, norm: str = "tic",
@@ -1469,34 +1681,83 @@ def pseudobulk_table(refs, targets, tol_ppm: float = DEFAULT_TOL_PPM, norm: str 
     loader = loader or SectionLoader(dense=False)   # lazy: stream the region's pixels only
     if own_loader:
         loader.prime(refs)                          # evict each cube as its last region is done
+    want_norm = bool(norm and norm != "none")
     # Resolved from session JSONs, before any cube is touched — so the scope of a slide's
     # normalization never depends on the order the loader happens to visit its regions in.
-    scope_rows = (_scope_rows_by_source(refs, sessions) if norm_scope == "tissue"
-                  and norm and norm != "none" else {})
+    all_scope_rows = _scope_rows_by_source(refs, sessions) if want_norm else {}
+    scope_rows = all_scope_rows if norm_scope == "tissue" else {}
+    # Count refs per source so compact per-slide caches are freed as soon as a slide finishes.
+    src_remaining: dict[str, int] = {}
+    for r in refs:
+        s = getattr(r, "source", "") or ""
+        src_remaining[s] = src_remaining.get(s, 0) + 1
+    single_pass_cache: dict[str, tuple[dict[int, int], np.ndarray]] = {}
+    norm_facs_cache: dict[int, np.ndarray] = {}
     rows, index, used, included = [], [], {}, []
     skipped: list[dict] = []
     n_pixels: list[int] = []
     try:
         for i, r in enumerate(refs):
             nm = r.name or session._display_name(r.source)
+            src = getattr(r, "source", "") or ""
             if progress is not None:
                 progress(i, len(refs), nm)
             got = loader.load(r)
+            if src in src_remaining:
+                src_remaining[src] -= 1
             if got is None:
                 skipped.append({"name": nm, "reason": "source missing / region not resolvable"})
+                if src_remaining.get(src, 0) <= 0:
+                    single_pass_cache.pop(src, None)
                 continue
             ds, pix = got
             if pix is None:
                 pix = np.arange(int(ds.n_pixels), dtype=int)
             if pix.size == 0:
                 skipped.append({"name": nm, "reason": "region has no pixels"})
+                if src_remaining.get(src, 0) <= 0:
+                    single_pass_cache.pop(src, None)
                 continue
-            X = ds.features_for_rows(targets_arr, pix, tol_ppm=tol_ppm, reduce=reduce,
-                                     norm="none")
-            if norm and norm != "none":
-                scope = scope_rows.get(getattr(r, "source", "") or "")
-                facs = np.asarray(ds.norm_factors(norm, scope=scope), dtype=float)[pix]
-                X = X / facs[:, None]
+
+            X = None
+            if want_norm:
+                is_lazy_unprimed = (
+                    hasattr(ds, "_read_many")
+                    and hasattr(ds, "_half_windows")
+                    and getattr(ds, "_pix", None) is None
+                    and hasattr(ds, "_dense")
+                    and ds._dense() is None
+                )
+                cached_sp = single_pass_cache.get(src)
+                if cached_sp is None and is_lazy_unprimed:
+                    scope = scope_rows.get(src)
+                    if norm_scope == "tissue" and scope is not None:
+                        extract_r = scope
+                        stream_r = scope
+                    else:
+                        ext_union = all_scope_rows.get(src)
+                        extract_r = (ext_union if ext_union is not None
+                                     else np.arange(int(ds.n_pixels), dtype=int))
+                        stream_r = None
+                    cached_sp = _single_pass_extract_and_norm(
+                        ds, targets_arr, extract_r, stream_r, norm, tol_ppm, reduce)
+                    single_pass_cache[src] = cached_sp
+                if cached_sp is not None:
+                    row_to_pos, X_all = cached_sp
+                    if all(int(p) in row_to_pos for p in pix):
+                        X = X_all[[row_to_pos[int(p)] for p in pix]]
+
+            if X is None:
+                X = ds.features_for_rows(targets_arr, pix, tol_ppm=tol_ppm, reduce=reduce,
+                                         norm="none")
+                if want_norm:
+                    facs_all = norm_facs_cache.get(id(ds))
+                    if facs_all is None:
+                        scope = scope_rows.get(src)
+                        facs_all = np.asarray(ds.norm_factors(norm, scope=scope), dtype=float)
+                        norm_facs_cache[id(ds)] = facs_all
+                    X = X / facs_all[pix][:, None]
+
             vals = agg(np.asarray(X, dtype=float), axis=0)
             row = {"group": r.group or ""}
             row.update(dict(zip(cols, (float(v) for v in vals))))
@@ -1504,6 +1765,9 @@ def pseudobulk_table(refs, targets, tol_ppm: float = DEFAULT_TOL_PPM, norm: str 
             if used[nm] > 1:
                 nm = f"{nm} #{used[nm]}"
             rows.append(row); index.append(nm); included.append(r); n_pixels.append(int(pix.size))
+            if src_remaining.get(src, 0) <= 0:
+                single_pass_cache.pop(src, None)
+                norm_facs_cache.pop(id(ds), None)
     finally:
         if own_loader:
             loader.close()
@@ -1566,19 +1830,22 @@ def pseudobulk_tidy(table, subject_by: str, compartment_from: str = "exact"):
     targets = table.attrs.get("targets") or targets_from_columns(feat_cols)
     n_pixels = table.attrs.get("n_pixels")
 
-    long = table[feat_cols].copy()
-    long.insert(0, "sample", table.index)
-    long.insert(1, "subject", subject)
-    long.insert(2, "compartment", compartment)
-    long.insert(3, "group", table["group"].to_numpy())
-    if n_pixels is not None and len(n_pixels) == len(table):
-        long.insert(4, "n_pixels", n_pixels)
-
-    id_vars = [c for c in long.columns if c not in feat_cols]
-    out = long.melt(id_vars=id_vars, value_vars=feat_cols, var_name="_col",
-                    value_name="intensity")
-    out["mz"] = out["_col"].map(dict(zip(feat_cols, targets)))
-    out = out.drop(columns="_col").reset_index(drop=True)
+    n_rows = len(table)
+    n_feat = len(feat_cols)
+    M = (table[feat_cols].to_numpy(dtype=float)
+         if n_feat else np.empty((n_rows, 0), dtype=float))
+    # Match pandas.melt order: feature (outer) × sample (inner), i.e., Fortran order of M.
+    data: dict[str, np.ndarray] = {
+        "sample": np.tile(table.index.to_numpy(), n_feat),
+        "subject": np.tile(subject, n_feat),
+        "compartment": np.tile(compartment, n_feat),
+        "group": np.tile(table["group"].to_numpy(), n_feat),
+    }
+    if n_pixels is not None and len(n_pixels) == n_rows:
+        data["n_pixels"] = np.tile(np.asarray(n_pixels), n_feat)
+    data["intensity"] = M.ravel(order="F")
+    data["mz"] = np.repeat(np.asarray(targets, dtype=float), n_rows)
+    out = pd.DataFrame(data)
     out.attrs["value"] = table.attrs.get("value")
     out.attrs["norm"] = table.attrs.get("norm")
     out.attrs["norm_scope"] = table.attrs.get("norm_scope")
@@ -1871,10 +2138,24 @@ class SectionLoader:
             self._consume(src)                   # still count it so refcounts stay aligned
             return None                          # synthetic / CSV / moved sources can't be loaded
         self._consume(src)                       # one consume per load() call (all paths below)
+        sp = (getattr(ref, "session_path", "") or "")
+        sess_data = None
         ds = self._cache.get(src)
         if ds is None:
             from .msi import MSIDataset           # lazy: keep heavy imports off module import
             ds = MSIDataset.from_imzml(src, lazy=True)
+            # Re-apply the slide's saved preprocessing / recalibration BEFORE restoring the
+            # cube sidecar or priming, so recalibrated slides are never analyzed from raw
+            # uncalibrated spectra and the cube lookup uses the matching preprocessing hash.
+            if sp and os.path.exists(sp):
+                try:
+                    sess_data = _load_session_cached(sp)
+                    from . import headless
+                    headless.apply_preprocessing(ds, sess_data)
+                except Exception:  # noqa: BLE001 — a broken session must never crash a load
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "session preprocessing restore failed for %s", sp, exc_info=True)
             self._restore_sidecar(ds, ref)           # reuse on-disk cube + prime stats if present
             if self._dense:                          # dense path (pooled pixels): whole cube in RAM
                 ds.to_ram()
@@ -1901,38 +2182,34 @@ class SectionLoader:
         pix = None
         region = (getattr(ref, "region", "") or "")
         if region:
-            sp = (getattr(ref, "session_path", "") or "")
-            try:
-                data = session.load_session(sp)
-            except (OSError, ValueError):
-                return None
+            if sess_data is None:
+                try:
+                    sess_data = _load_session_cached(sp)
+                except (OSError, ValueError):
+                    return None
             # Resolve the region's pixels (saved mask, or reconstructed from cluster `segments`
             # over the session labels — the app's primary region type saves an empty mask). So
             # these regions aren't silently dropped from the embedding while the group comparison
             # (which reads feature_scopes) keeps them — both analyses agree on cohort membership.
-            pix = region_pixels(data, region)
+            pix = region_pixels(sess_data, region)
             if pix is None or pix.size == 0:
                 return None                      # region truly gone → skip cleanly
         return ds, pix
 
     def _restore_sidecar(self, ds, ref) -> bool:
-        """Reuse the fingerprint-guarded ``.cache.npz`` sidecar (prime stats + cube) written
-        beside a sample's managed session, so a cohort member **skips the prime pass** — and a
-        lazy ion-image render (Export Studio) gets a ready cube — instead of recomputing it on
-        every cohort run. The same fast-path the interactive reopen uses. A cache miss/mismatch
-        is normal and silent; only a genuine read error is logged (never swallowed blindly).
-
-        Skipped for processed/ragged data (no shared m/z axis): there the sidecar key
-        (:func:`library.dataset_fingerprint`) would itself cost a full streaming pass, defeating
-        the point."""
+        """Reuse the fingerprint-guarded cube sidecar (prime stats + cube) written beside a
+        sample's managed session, so a cohort member **skips the prime pass** — and a lazy
+        ion-image render (Export Studio) gets a ready cube — instead of recomputing it on
+        every cohort run. Works for both continuous and processed-mode slides (now that
+        ``mz_range`` is persisted) and includes the active preprocessing hash in the lookup
+        fingerprint so a raw cube is never served to a recalibrated slide."""
         sp = (getattr(ref, "session_path", "") or "")
         store = getattr(ds, "store", None)
         if not sp or store is None:
             return False
         try:
-            if store.shared_axis() is None:
-                return False
-            got = session.load_cube(sp, library.dataset_fingerprint(ds), ds.n_pixels)
+            from . import headless
+            got = session.load_cube(sp, headless.cube_fingerprint(ds), ds.n_pixels)
         except Exception:  # noqa: BLE001 — a broken sidecar must never block a cohort load
             import logging
             logging.getLogger(__name__).warning(

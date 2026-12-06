@@ -31,6 +31,7 @@ seed). Pure NumPy; no new hard dependency.
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import numpy as np
@@ -513,8 +514,89 @@ _METRIC_FUNCS = {
 }
 
 
+class LibraryIndex:
+    """Sorted precursor-m/z index over a list of :class:`RefSpectrum` records.
+
+    Enables O(log N) precursor window lookup via :func:`numpy.searchsorted`
+    instead of scanning the full library on every query.
+    """
+
+    def __init__(self, library: list[RefSpectrum]):
+        self.refs = list(library)
+        n = len(self.refs)
+        if n == 0:
+            self._pre_sorted = np.empty(0, dtype=np.float64)
+            self._order = np.empty(0, dtype=np.intp)
+            self._nonfinite_idx = np.empty(0, dtype=np.intp)
+            return
+        pre = np.fromiter(
+            (float(getattr(r, "precursor", 0.0) or 0.0) for r in self.refs),
+            dtype=np.float64,
+            count=n,
+        )
+        finite_mask = np.isfinite(pre)
+        if finite_mask.all():
+            order = np.argsort(pre, kind="mergesort")
+            self._pre_sorted = pre[order]
+            self._order = order
+            self._nonfinite_idx = np.empty(0, dtype=np.intp)
+        else:
+            fin_idx = np.flatnonzero(finite_mask)
+            fin_pre = pre[fin_idx]
+            sub_order = np.argsort(fin_pre, kind="mergesort")
+            self._order = fin_idx[sub_order]
+            self._pre_sorted = fin_pre[sub_order]
+            self._nonfinite_idx = np.flatnonzero(~finite_mask)
+
+    def __len__(self) -> int:
+        return len(self.refs)
+
+    def candidates(self, precursor: float, tol_da: float) -> list[RefSpectrum]:
+        """Return references whose precursor lies within ``tol_da`` of ``precursor``,
+        preserving original library order."""
+        if not self.refs:
+            return []
+        if not np.isfinite(precursor) or not np.isfinite(tol_da):
+            return list(self.refs)
+        eps = max(1e-12, abs(precursor) * 1e-12)
+        lo = int(np.searchsorted(self._pre_sorted, precursor - tol_da - eps, side="left"))
+        hi = int(np.searchsorted(self._pre_sorted, precursor + tol_da + eps, side="right"))
+        if lo >= hi and self._nonfinite_idx.size == 0:
+            return []
+        idxs = self._order[lo:hi]
+        if self._nonfinite_idx.size:
+            idxs = np.concatenate([idxs, self._nonfinite_idx])
+        if idxs.size > 1:
+            idxs = np.sort(idxs)
+        refs = self.refs
+        return [refs[i] for i in idxs.tolist() if abs(refs[i].precursor - precursor) <= tol_da]
+
+
+_LIBRARY_INDEX_CACHE: OrderedDict[int, tuple] = OrderedDict()
+_LIBRARY_INDEX_CACHE_MAX = 8
+
+
+def _get_library_index(library) -> LibraryIndex:
+    if isinstance(library, LibraryIndex):
+        return library
+    key = id(library)
+    n = len(library)
+    sig = (n, library[0] if n else None, library[n // 2] if n else None, library[-1] if n else None)
+    entry = _LIBRARY_INDEX_CACHE.get(key)
+    if entry is not None:
+        cached_lib, cached_sig, index = entry
+        if cached_lib is library and cached_sig == sig:
+            _LIBRARY_INDEX_CACHE.move_to_end(key)
+            return index
+    index = LibraryIndex(library)
+    _LIBRARY_INDEX_CACHE[key] = (library, sig, index)
+    if len(_LIBRARY_INDEX_CACHE) > _LIBRARY_INDEX_CACHE_MAX:
+        _LIBRARY_INDEX_CACHE.popitem(last=False)
+    return index
+
+
 def match_spectrum_to_library(
-    query, library: list[RefSpectrum], *,
+    query, library: list[RefSpectrum] | LibraryIndex, *,
     tol_da: float = 0.02, precursor_tol_da: float = 0.02,
     metric: str = "entropy",
     min_score: float = 0.0, top_n: int = 5,
@@ -525,10 +607,10 @@ def match_spectrum_to_library(
     Computes all three similarity metrics per reference; the primary ranking score
     is ``metric`` (``'entropy'`` | ``'cosine'`` | ``'modified_cosine'``). When
     ``require_precursor`` is True, only references within ``precursor_tol_da`` of
-    the query precursor are scored; set it False for an analog search (best paired
-    with ``metric='modified_cosine'``). Returns the top ``top_n`` hits with score
-    ≥ ``min_score``, sorted by descending primary score (ties broken by descending
-    ``n_matched``).
+    the query precursor are scored (using a sorted precursor binary-search index);
+    set it False for an analog search (best paired with ``metric='modified_cosine'``).
+    Returns the top ``top_n`` hits with score ≥ ``min_score``, sorted by descending
+    primary score (ties broken by descending ``n_matched``).
     """
     if metric not in _METRIC_FUNCS:
         raise ValueError(
@@ -539,11 +621,13 @@ def match_spectrum_to_library(
     # once and build the direct alignment once — shared by cosine + entropy + the
     # direct leg of modified_cosine (audit plan 23, item A).
     q_mz, q_in = _clean_normalize(*_as_arrays(query)[:2])
+    if require_precursor:
+        lib_index = _get_library_index(library)
+        candidates = lib_index.candidates(q_pre, precursor_tol_da)
+    else:
+        candidates = library.refs if isinstance(library, LibraryIndex) else library
     hits: list[LibraryHit] = []
-    for ref in library:
-        if require_precursor:
-            if abs(ref.precursor - q_pre) > precursor_tol_da:
-                continue
+    for ref in candidates:
         r_mz, r_in = _clean_normalize(*_as_arrays(ref)[:2])
         pairs = _align(q_mz, r_mz, tol_da=tol_da) if q_mz.size and r_mz.size else []
         r_pre = float(getattr(ref, "precursor", 0.0) or 0.0)

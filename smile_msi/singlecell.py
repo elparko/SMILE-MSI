@@ -57,11 +57,14 @@ Literature
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from .constants import DEFAULT_TOL_PPM
+
+_NUMBA_CACHE: dict = {}
 
 SEGMENT_BACKENDS = ("watershed", "cellpose", "stardist")
 WEIGHTINGS = ("area", "centroid")
@@ -312,11 +315,31 @@ def _relabel_min_area(label_image: np.ndarray, min_area: float) -> np.ndarray:
     """Drop labels with area < ``min_area`` and compact the remaining labels to
     ``1..K`` (background stays 0)."""
     lab = np.asarray(label_image, dtype=np.int32)
-    uniq, _, areas = _label_props(lab)
-    keep = uniq[areas >= max(1.0, float(min_area))]
+    if lab.size == 0:
+        return lab.copy()
+    max_id = int(lab.max())
+    if max_id <= 0:
+        return np.zeros_like(lab)
+    min_px = max(1.0, float(min_area))
+    pos_lab = np.where(lab > 0, lab, 0) if int(lab.min()) < 0 else lab
+    if max_id <= max(lab.size, 1_000_000):
+        counts = np.bincount(pos_lab.ravel(), minlength=max_id + 1)
+        counts[0] = 0
+        keep = counts >= min_px
+        lut = np.zeros(max_id + 1, dtype=np.int32)
+        lut[keep] = np.arange(1, int(keep.sum()) + 1, dtype=np.int32)
+        return lut[pos_lab]
+    # Sparse high-id fallback: O(N log N) via unique + searchsorted, preserving ascending order
+    uniq, counts = np.unique(pos_lab, return_counts=True)
+    keep = uniq[(uniq > 0) & (counts >= min_px)]
+    if keep.size == 0:
+        return np.zeros_like(lab)
+    idx = np.searchsorted(keep, pos_lab)
+    in_bounds = idx < keep.size
+    matched = np.zeros_like(pos_lab, dtype=bool)
+    matched[in_bounds] = keep[idx[in_bounds]] == pos_lab[in_bounds]
     out = np.zeros_like(lab)
-    for new_id, old in enumerate(keep, start=1):
-        out[lab == old] = new_id
+    out[matched] = (idx[matched] + 1).astype(np.int32)
     return out
 
 
@@ -494,6 +517,84 @@ def _pixel_footprint_in_optical(transform: np.ndarray) -> float:
     return 1.0 / s
 
 
+def _map_area_nb_impl(base_xy, ox, oy, Minv, lab, id_lut, n_cells):
+    """Numba kernel sampling each MSI pixel footprint onto the optical label image."""
+    n_pixels = base_xy.shape[0]
+    S = ox.shape[0]
+    Hopt, Wopt = lab.shape
+    max_lut = id_lut.shape[0]
+    m00, m01, m02 = Minv[0, 0], Minv[0, 1], Minv[0, 2]
+    m10, m11, m12 = Minv[1, 0], Minv[1, 1], Minv[1, 2]
+    m20, m21, m22 = Minv[2, 0], Minv[2, 1], Minv[2, 2]
+    cells_per_pixel = np.zeros(n_pixels, dtype=np.int64)
+    cell_slot = np.full(n_cells, -1, dtype=np.int32)
+    seen_ci = np.empty(S, dtype=np.int32)
+    seen_ct = np.empty(S, dtype=np.int32)
+
+    cap = max(16, n_pixels * 2)
+    out_pix = np.empty(cap, dtype=np.int32)
+    out_ci = np.empty(cap, dtype=np.int32)
+    out_ct = np.empty(cap, dtype=np.int32)
+    nnz = 0
+
+    for p in range(n_pixels):
+        bx = base_xy[p, 0]
+        by = base_xy[p, 1]
+        n_seen = 0
+        for s in range(S):
+            sx = bx + ox[s]
+            sy = by + oy[s]
+            w = m20 * sx + m21 * sy + m22
+            if w == 0.0:
+                w = 1.0
+            oc = (m00 * sx + m01 * sy + m02) / w
+            orr = (m10 * sx + m11 * sy + m12) / w
+            cc = int(math.floor(oc + 0.5))
+            rr = int(math.floor(orr + 0.5))
+            if 0 <= cc < Wopt and 0 <= rr < Hopt:
+                v = lab[rr, cc]
+                if 0 < v < max_lut:
+                    ci = id_lut[v]
+                    if ci >= 0:
+                        slot = cell_slot[ci]
+                        if slot == -1:
+                            cell_slot[ci] = n_seen
+                            seen_ci[n_seen] = ci
+                            seen_ct[n_seen] = 1
+                            n_seen += 1
+                        else:
+                            seen_ct[slot] += 1
+        cells_per_pixel[p] = n_seen
+        if nnz + n_seen > cap:
+            new_cap = max(cap * 2, nnz + n_seen)
+            npix = np.empty(new_cap, dtype=np.int32)
+            nci = np.empty(new_cap, dtype=np.int32)
+            nct = np.empty(new_cap, dtype=np.int32)
+            npix[:nnz] = out_pix[:nnz]
+            nci[:nnz] = out_ci[:nnz]
+            nct[:nnz] = out_ct[:nnz]
+            out_pix, out_ci, out_ct = npix, nci, nct
+            cap = new_cap
+        for j in range(n_seen):
+            ci = seen_ci[j]
+            out_pix[nnz] = p
+            out_ci[nnz] = ci
+            out_ct[nnz] = seen_ct[j]
+            nnz += 1
+            cell_slot[ci] = -1
+    return out_pix[:nnz], out_ci[:nnz], out_ct[:nnz], cells_per_pixel
+
+
+def _get_map_area_nb():
+    if "map_area" not in _NUMBA_CACHE:
+        try:
+            from numba import njit
+            _NUMBA_CACHE["map_area"] = njit(cache=True)(_map_area_nb_impl)
+        except Exception:  # noqa: BLE001
+            _NUMBA_CACHE["map_area"] = None
+    return _NUMBA_CACHE["map_area"]
+
+
 def map_pixels_to_cells(
     ds,
     cells: CellSet,
@@ -575,74 +676,113 @@ def map_pixels_to_cells(
         foot_opt = _pixel_footprint_in_optical(M)
     foot_opt = max(1.0, float(foot_opt))
 
-    # accumulate per (pixel, cell) overlap counts in a dict keyed by (pix, cell_idx)
-    # using sampling of the footprint at optical resolution.
-    overlap = {}                          # (pix_row, cell_idx) -> sampled area
-    cells_per_pixel = np.zeros(n_pixels, dtype=int)
-
     # number of samples along each footprint edge (>=1); cap for very large footprints.
     n_side = int(min(64, max(1, round(foot_opt))))
     # sample offsets within a base-pixel, centred on the pixel: [-0.5, 0.5)
     offs = (np.arange(n_side) + 0.5) / n_side - 0.5     # in base-px units
     ox, oy = np.meshgrid(offs, offs)
-    ox = ox.ravel()
-    oy = oy.ravel()
+    ox = np.ascontiguousarray(ox.ravel(), dtype=np.float64)
+    oy = np.ascontiguousarray(oy.ravel(), dtype=np.float64)
     cell_area = float(n_side * n_side)     # samples per pixel footprint
 
-    for p in range(n_pixels):
-        bx, by = base_xy[p, 0], base_xy[p, 1]
-        sx = bx + ox                       # base-frame sample x
-        sy = by + oy
-        pts = np.column_stack([sx, sy, np.ones(sx.size)])      # (S, 3)
-        opt = pts @ Minv.T                 # base -> optical
-        w = opt[:, 2:3]
-        w = np.where(w == 0, 1.0, w)
-        oc = opt[:, 0] / w[:, 0]           # optical col
-        orr = opt[:, 1] / w[:, 0]          # optical row
-        cc = np.floor(oc + 0.5).astype(int)
-        rr = np.floor(orr + 0.5).astype(int)
-        inside = (cc >= 0) & (cc < Wopt) & (rr >= 0) & (rr < Hopt)
-        if not inside.any():
-            continue
-        vals = lab[rr[inside], cc[inside]]
-        hit = vals[vals > 0]
-        if hit.size == 0:
-            continue
-        ids, counts = np.unique(hit, return_counts=True)
-        seen = 0
-        for v, ct in zip(ids, counts):
-            ci = id_to_idx.get(int(v))
-            if ci is None:
+    max_cid = int(cell_ids.max()) if cell_ids.size else 0
+    nb_fn = _get_map_area_nb() if (n_cells > 0 and max_cid <= max(lab.size, 1_000_000)) else None
+
+    if nb_fn is not None:
+        id_lut = np.full(max_cid + 1, -1, dtype=np.int32)
+        pos_mask = cell_ids > 0
+        id_lut[cell_ids[pos_mask]] = np.flatnonzero(pos_mask).astype(np.int32)
+        out_pix, out_ci, out_ct, cells_per_pixel = nb_fn(
+            np.ascontiguousarray(base_xy, dtype=np.float64),
+            ox, oy,
+            np.ascontiguousarray(Minv, dtype=np.float64),
+            np.ascontiguousarray(lab, dtype=np.int32),
+            id_lut,
+            n_cells,
+        )
+        cells_per_pixel = cells_per_pixel.astype(int, copy=False)
+        from scipy import sparse
+
+        W = sparse.csc_matrix(
+            (out_ct.astype(np.float64) / cell_area, (out_pix, out_ci)),
+            shape=(n_pixels, n_cells),
+        )
+        W.sort_indices()
+        indptr, indices, data = W.indptr, W.indices, W.data
+        cell_pixels = []
+        cell_weights = []
+        cell_support = np.zeros(n_cells, dtype=float)
+        for ci in range(n_cells):
+            s0, s1 = indptr[ci], indptr[ci + 1]
+            if s1 > s0:
+                pix = indices[s0:s1].astype(int, copy=True)
+                wt = data[s0:s1].astype(float, copy=True)
+                s = float(wt.sum())
+                cell_support[ci] = s
+                if s > 0:
+                    wt /= s
+                cell_pixels.append(pix)
+                cell_weights.append(wt)
+            else:
+                cell_pixels.append(np.zeros(0, dtype=int))
+                cell_weights.append(np.zeros(0, dtype=float))
+    else:
+        # Pure-Python fallback (also used when n_cells == 0 or cell_ids are sparse huge ints)
+        overlap = {}                       # (pix_row, cell_idx) -> sampled area
+        cells_per_pixel = np.zeros(n_pixels, dtype=int)
+        for p in range(n_pixels):
+            bx, by = base_xy[p, 0], base_xy[p, 1]
+            sx = bx + ox                   # base-frame sample x
+            sy = by + oy
+            pts = np.column_stack([sx, sy, np.ones(sx.size)])      # (S, 3)
+            opt = pts @ Minv.T             # base -> optical
+            w = opt[:, 2:3]
+            w = np.where(w == 0, 1.0, w)
+            oc = opt[:, 0] / w[:, 0]       # optical col
+            orr = opt[:, 1] / w[:, 0]      # optical row
+            cc = np.floor(oc + 0.5).astype(int)
+            rr = np.floor(orr + 0.5).astype(int)
+            inside = (cc >= 0) & (cc < Wopt) & (rr >= 0) & (rr < Hopt)
+            if not inside.any():
                 continue
-            overlap[(p, ci)] = overlap.get((p, ci), 0.0) + ct / cell_area
-            seen += 1
-        cells_per_pixel[p] = seen
+            vals = lab[rr[inside], cc[inside]]
+            hit = vals[vals > 0]
+            if hit.size == 0:
+                continue
+            ids, counts = np.unique(hit, return_counts=True)
+            seen = 0
+            for v, ct in zip(ids, counts):
+                ci = id_to_idx.get(int(v))
+                if ci is None:
+                    continue
+                overlap[(p, ci)] = overlap.get((p, ci), 0.0) + ct / cell_area
+                seen += 1
+            cells_per_pixel[p] = seen
 
-    # build CSR-like per-cell lists
-    by_cell_pix = [[] for _ in range(n_cells)]
-    by_cell_w = [[] for _ in range(n_cells)]
-    for (p, ci), w in overlap.items():
-        by_cell_pix[ci].append(p)
-        by_cell_w[ci].append(w)
+        by_cell_pix = [[] for _ in range(n_cells)]
+        by_cell_w = [[] for _ in range(n_cells)]
+        for (p, ci), w in overlap.items():
+            by_cell_pix[ci].append(p)
+            by_cell_w[ci].append(w)
 
-    cell_pixels = []
-    cell_weights = []
-    cell_support = np.zeros(n_cells, dtype=float)
-    for ci in range(n_cells):
-        if by_cell_pix[ci]:
-            pix = np.asarray(by_cell_pix[ci], dtype=int)
-            wt = np.asarray(by_cell_w[ci], dtype=float)
-            order = np.argsort(pix)
-            pix = pix[order]
-            wt = wt[order]
-            s = wt.sum()                          # raw overlap area, MSI-pixel units
-            cell_support[ci] = s
-            wt = wt / s if s > 0 else wt
-            cell_pixels.append(pix)
-            cell_weights.append(wt)
-        else:
-            cell_pixels.append(np.zeros(0, dtype=int))
-            cell_weights.append(np.zeros(0, dtype=float))
+        cell_pixels = []
+        cell_weights = []
+        cell_support = np.zeros(n_cells, dtype=float)
+        for ci in range(n_cells):
+            if by_cell_pix[ci]:
+                pix = np.asarray(by_cell_pix[ci], dtype=int)
+                wt = np.asarray(by_cell_w[ci], dtype=float)
+                order = np.argsort(pix)
+                pix = pix[order]
+                wt = wt[order]
+                s = wt.sum()                      # raw overlap area, MSI-pixel units
+                cell_support[ci] = s
+                wt = wt / s if s > 0 else wt
+                cell_pixels.append(pix)
+                cell_weights.append(wt)
+            else:
+                cell_pixels.append(np.zeros(0, dtype=int))
+                cell_weights.append(np.zeros(0, dtype=float))
 
     return PixelCellMap(
         n_cells=n_cells,

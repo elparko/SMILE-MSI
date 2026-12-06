@@ -22,10 +22,16 @@ from __future__ import annotations
 import bisect
 import math
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 
+import numpy as np
+
 from .lipiddb import Lipid, build_database
-from .masses import NEG_ADDUCTS, POS_ADDUCTS, ion_mz, adduct_charge, ppm_error
+from .masses import (
+    ADDUCT_CHARGE, ADDUCTS, NEG_ADDUCTS, POS_ADDUCTS,
+    ion_mz, adduct_charge, ppm_error,
+)
 
 # Released N-glycan classes (glycan.py). Native glycans fly as [M+Na]+ / [M+K]+ in positive
 # mode and, when acidic (sialic acid, sulfate, GlcA), as [M-H]- / [M-2H]2- in negative mode;
@@ -177,28 +183,62 @@ class Annotator:
         self._db_arg = db            # the raw DB argument (None = built-in) — see matches()
         self.lipids = db if db is not None else build_database()
         # Precompute a sorted (ion_mz, adduct, lipid) index for fast lookup.
-        # Multiply-charged adducts are only enumerated for classes that actually
-        # form them (see _MULTICHARGE_CLASSES).
+        # Group by (lipid_class, charge_sites) so adduct eligibility is resolved
+        # once per class rather than per lipid, and vectorize m/z + sort in NumPy.
         neg = self.mode == "negative"
-        self._index = []
+        adduct_info = [
+            (
+                add,
+                float(ADDUCTS[add]),
+                int(ADDUCT_CHARGE.get(add, 1)),
+                _MULTICHARGE_ADDUCT_CLASSES.get(add, ()),
+                _ADDUCT_CLASS_WHITELIST.get(add),
+            )
+            for add in self.adducts
+        ]
+        groups: dict[tuple[str, int], list[Lipid]] = defaultdict(list)
         for lip in self.lipids:
-            if neg and lip.lipid_class in _POSITIVE_ONLY_CLASSES:
+            groups[(lip.lipid_class, getattr(lip, "charge_sites", 1))].append(lip)
+
+        mzs_parts: list[np.ndarray] = []
+        adds_parts: list[str] = []
+        lips_parts: list[Lipid] = []
+        for (cls, cs), lips in groups.items():
+            if neg and cls in _POSITIVE_ONLY_CLASSES:
                 continue                                  # neutral lipids: positive mode only
-            for add in self.adducts:
-                z = adduct_charge(add)
-                if z > 1 and lip.lipid_class not in _MULTICHARGE_ADDUCT_CLASSES.get(add, ()) \
-                        and not (neg and getattr(lip, "charge_sites", 1) >= z):
+            blocked = _CLASS_ADDUCT_BLOCKLIST.get(_bare_class(cls), ())
+            allowed_specs = []
+            for add, delta, z, mc, wl in adduct_info:
+                if z > 1 and cls not in mc and not (neg and cs >= z):
                     # a record's own acidic-site count only unlocks the *negative* multiply-
                     # charged forms (deprotonation per acid); [M+2H]2+ stays class-gated
                     continue
-                allowed = _ADDUCT_CLASS_WHITELIST.get(add)
-                if allowed is not None and lip.lipid_class not in allowed:
-                    continue                                  # adduct chemically impossible for this class
-                if add in _CLASS_ADDUCT_BLOCKLIST.get(_bare_class(lip.lipid_class), ()):
+                if wl is not None and cls not in wl:
+                    continue                              # adduct chemically impossible for this class
+                if add in blocked:
                     continue
-                self._index.append((ion_mz(lip.neutral_mass, add), add, lip))
-        self._index.sort(key=lambda t: t[0])
-        self._mzs = [t[0] for t in self._index]
+                allowed_specs.append((add, delta, z))
+            if not allowed_specs:
+                continue
+            n = len(lips)
+            masses = np.fromiter((l.neutral_mass for l in lips), dtype=np.float64, count=n)
+            for add, delta, z in allowed_specs:
+                mzs_parts.append((masses + delta) if z == 1 else (masses + delta) / z)
+                adds_parts.extend([add] * n)
+                lips_parts.extend(lips)
+
+        if mzs_parts:
+            all_mzs = np.concatenate(mzs_parts)
+            order = np.argsort(all_mzs, kind="stable")
+            self._mzs_arr = all_mzs[order]
+            self._order = order
+        else:
+            self._mzs_arr = np.empty(0, dtype=np.float64)
+            self._order = np.empty(0, dtype=np.intp)
+        self._adds_raw = adds_parts
+        self._lips_raw = lips_parts
+        self._index_cache: list[tuple[float, str, Lipid]] | None = None
+        self._mzs_cache: list[float] | None = None
         # Per-instance memo for annotate_mz. The index and tolerance are fixed at construction
         # (any mode/tolerance/DB change builds a *fresh* Annotator), so the candidates for a
         # given m/z never change for this instance. Switching or rendering a feature list calls
@@ -206,6 +246,23 @@ class Annotator:
         # that to one real lookup per distinct m/z. Keyed on the exact float → zero behaviour
         # change; callers treat the result read-only (slice/index), never mutate it in place.
         self._mz_cache: dict[float, list] = {}
+
+    @property
+    def _mzs(self) -> list[float]:
+        if self._mzs_cache is None:
+            self._mzs_cache = self._mzs_arr.tolist()
+        return self._mzs_cache
+
+    @property
+    def _index(self) -> list[tuple[float, str, Lipid]]:
+        if self._index_cache is None:
+            mzs = self._mzs
+            adds = self._adds_raw
+            lips = self._lips_raw
+            self._index_cache = [
+                (m, adds[o], lips[o]) for m, o in zip(mzs, self._order.tolist())
+            ]
+        return self._index_cache
 
     def set_ppm_tol(self, ppm_tol: float) -> None:
         """Retune the match tolerance in place, WITHOUT rebuilding the index. `_index`/`_mzs`
@@ -243,11 +300,19 @@ class Annotator:
         if cached is not None:
             return cached
         win = mz * self.ppm_tol / 1e6
-        lo = bisect.bisect_left(self._mzs, mz - win)
-        hi = bisect.bisect_right(self._mzs, mz + win)
+        mzs_arr = self._mzs_arr
+        lo = int(np.searchsorted(mzs_arr, mz - win, side="left"))
+        hi = int(np.searchsorted(mzs_arr, mz + win, side="right"))
         prior_scale = self.ppm_tol * PRIOR_WINDOW_FRAC      # tolerance-relative tie-break weight
         out = []
-        for theo, add, lip in self._index[lo:hi]:
+        order = self._order
+        adds = self._adds_raw
+        lips = self._lips_raw
+        for i in range(lo, hi):
+            o = int(order[i])
+            theo = float(mzs_arr[i])
+            add = adds[o]
+            lip = lips[o]
             ppm = ppm_error(mz, theo)
             prior = lip.tissue_prior + self._adduct_prior(lip.lipid_class, add)
             score = -abs(ppm) + prior_scale * prior

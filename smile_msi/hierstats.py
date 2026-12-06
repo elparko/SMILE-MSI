@@ -390,6 +390,243 @@ def _wald_joint(beta, vcov, R, df_den):
     return float(f_dist.sf(stat, q, df_den))
 
 
+def _reml_batch_fit(Y: np.ndarray, D: np.ndarray, subj_inv: np.ndarray, n_sub: int):
+    """Vectorized batched profile-REML solver for ``y ~ D beta + (1 | subject)``.
+
+    Solves all ``G`` columns of ``Y`` (shape ``(n, G)``, all finite) sharing the same design
+    ``D`` (full column rank, ``(n, p)``) and subject assignment ``subj_inv`` (``0 .. n_sub-1``)
+    in batched NumPy/BLAS operations. Uses the Sherman-Morrison block-diagonal identity for
+    ``V(lambda) = I + lambda Z Z^T``, centers ``Y`` on its OLS residuals to avoid cancellation,
+    handles boundary ``lambda = 0`` (zero between-subject variance) cleanly as exact OLS without
+    dropping features, and computes statsmodels-equivalent joint observed Hessian covariances
+    for interior optima.
+
+    Returns ``(beta, V)`` with shapes ``(G, p)`` and ``(G, p, p)``.
+    """
+    n, p = D.shape
+    G = Y.shape[1]
+    fac = float(n - p)
+
+    ni = np.bincount(subj_inv, minlength=n_sub).astype(float)
+    Z = np.zeros((n, n_sub), dtype=float)
+    Z[np.arange(n), subj_inv] = 1.0
+
+    XtX = D.T @ D                                      # (p, p)
+    SX = Z.T @ D                                       # (m, p)
+    SX_outer_flat = (SX[:, :, None] * SX[:, None, :]).reshape(n_sub, p * p)
+
+    # Project onto OLS residuals R = Y - D @ beta_ols. Because REML depends only on error
+    # contrasts orthogonal to D, replacing Y with R gives the exact same profile likelihood
+    # while eliminating catastrophic cancellation when baseline >> residual variance.
+    beta_ols = np.linalg.solve(XtX, D.T @ Y)           # (p, G)
+    R = Y - D @ beta_ols                               # (n, G)
+    r_ss = np.einsum("ng,ng->g", R, R)                 # (G,)
+    SR = Z.T @ R                                       # (m, G)
+
+    beta_out = beta_ols.T.copy()                       # (G, p)
+    V_out = np.zeros((G, p, p), dtype=float)
+
+    nz = np.isfinite(r_ss) & (r_ss > 1e-30)
+    if not nz.any():
+        return beta_out, V_out
+
+    nz_idx = np.flatnonzero(nz)
+    R_nz = R[:, nz_idx]
+    SR_nz = SR[:, nz_idx]
+    r_ss_nz = r_ss[nz_idx]
+    G_nz = nz_idx.size
+
+    # Stage 1: coarse grid search on rho = lambda / (1 + lambda) in [0, 1).
+    # Each grid point shares one scalar lambda across all G_nz features, so X^T V^-1 X is a
+    # single (p, p) matrix per grid point.
+    rho_grid = np.concatenate([
+        [0.0],
+        np.geomspace(1e-4, 0.05, 8),
+        np.linspace(0.06, 0.94, 17),
+        1.0 - np.geomspace(0.04, 1e-6, 7),
+    ])
+    n_grid = rho_grid.size
+    obj = np.full((n_grid, G_nz), np.inf, dtype=float)
+    SR_sq = SR_nz * SR_nz
+    for k, rho in enumerate(rho_grid):
+        lam = 0.0 if rho == 0.0 else rho / (1.0 - rho)
+        w = lam / (1.0 + ni * lam)                     # (m,)
+        logdet_V = float(np.sum(np.log1p(ni * lam)))
+        xtvix = XtX - (SX.T * w) @ SX                  # (p, p)
+        sign, logdet_X = np.linalg.slogdet(xtvix)
+        if sign <= 0:
+            continue
+        if lam == 0.0:
+            Q = r_ss_nz
+        else:
+            xtvr = -SX.T @ (w[:, None] * SR_nz)        # (p, G_nz)
+            beta_r = np.linalg.solve(xtvix, xtvr)      # (p, G_nz)
+            Q = r_ss_nz - (w @ SR_sq) - np.einsum("pg,pg->g", beta_r, xtvr)
+        good_q = Q > 0.0
+        obj[k, good_q] = logdet_V + float(logdet_X) + fac * np.log(Q[good_q])
+
+    best_k = np.argmin(obj, axis=0)
+    lo = rho_grid[np.maximum(best_k - 1, 0)].copy()
+    hi = rho_grid[np.minimum(best_k + 1, n_grid - 1)].copy()
+
+    def _eval_rho_vec(rho_v, sr_v, sr_sq_v, rss_v):
+        lam_v = rho_v / (1.0 - rho_v)
+        w_v = lam_v[None, :] / (1.0 + ni[:, None] * lam_v[None, :])    # (m, k)
+        logdet_V_v = np.sum(np.log1p(ni[:, None] * lam_v[None, :]), axis=0)
+        xtvix_v = XtX[None, :, :] - (w_v.T @ SX_outer_flat).reshape(-1, p, p)
+        sign_v, logdet_X_v = np.linalg.slogdet(xtvix_v)
+        xtvr_v = -SX.T @ (w_v * sr_v)                  # (p, k)
+        beta_r_v = np.linalg.solve(xtvix_v, xtvr_v.T[..., None])[..., 0]
+        Q_v = rss_v - np.sum(w_v * sr_sq_v, axis=0) - np.einsum("kp,pk->k", beta_r_v, xtvr_v)
+        ok_v = (sign_v > 0) & (Q_v > 0.0)
+        out_v = np.full(rho_v.size, np.inf, dtype=float)
+        if ok_v.any():
+            out_v[ok_v] = logdet_V_v[ok_v] + logdet_X_v[ok_v] + fac * np.log(Q_v[ok_v])
+        return out_v
+
+    # Stage 2: vectorized golden-section refinement on each feature's bracket [lo, hi].
+    invphi = 0.5 * (np.sqrt(5.0) - 1.0)
+    invphi2 = 1.0 - invphi                             # (3 - sqrt(5)) / 2
+    x1 = lo + invphi2 * (hi - lo)
+    x2 = lo + invphi * (hi - lo)
+    f1 = _eval_rho_vec(x1, SR_nz, SR_sq, r_ss_nz)
+    f2 = _eval_rho_vec(x2, SR_nz, SR_sq, r_ss_nz)
+    for _ in range(42):
+        active = (hi - lo) > 1e-9
+        if not active.any():
+            break
+        go_left = active & (f1 <= f2)
+        go_right = active & (f1 > f2)
+        if go_left.any():
+            hi[go_left] = x2[go_left]
+            x2[go_left] = x1[go_left]
+            f2[go_left] = f1[go_left]
+            x1[go_left] = lo[go_left] + invphi2 * (hi[go_left] - lo[go_left])
+            f1[go_left] = _eval_rho_vec(x1[go_left], SR_nz[:, go_left],
+                                        SR_sq[:, go_left], r_ss_nz[go_left])
+        if go_right.any():
+            lo[go_right] = x1[go_right]
+            x1[go_right] = x2[go_right]
+            f1[go_right] = f2[go_right]
+            x2[go_right] = lo[go_right] + invphi * (hi[go_right] - lo[go_right])
+            f2[go_right] = _eval_rho_vec(x2[go_right], SR_nz[:, go_right],
+                                         SR_sq[:, go_right], r_ss_nz[go_right])
+
+    rho_hat = 0.5 * (lo + hi)
+    f_hat = _eval_rho_vec(rho_hat, SR_nz, SR_sq, r_ss_nz)
+    # Snap to exact boundary lambda = 0 whenever OLS is at least as good (Bug 2: zero
+    # between-subject variance is a valid REML boundary fit, never a dropped feature).
+    at_boundary = (obj[0] <= f_hat + 1e-12) | (rho_hat < 1e-9)
+    lam_hat = np.where(at_boundary, 0.0, rho_hat / np.maximum(1.0 - rho_hat, 1e-12))
+
+    # Final GLS fixed-effect estimates and covariance matrices.
+    a = 1.0 / (1.0 + ni[:, None] * lam_hat[None, :])   # (m, G_nz)
+    w = lam_hat[None, :] * a                           # (m, G_nz)
+    xtvix = XtX[None, :, :] - (w.T @ SX_outer_flat).reshape(-1, p, p)
+    xtvr = -SX.T @ (w * SR_nz)                         # (p, G_nz)
+    beta_r = np.linalg.solve(xtvix, xtvr.T[..., None])[..., 0]
+    beta_nz = beta_ols[:, nz_idx].T + beta_r           # (G_nz, p)
+
+    # Exact final residuals r = R - D @ beta_r for Q and joint Hessian (no cancellation).
+    r_fin = R_nz - D @ beta_r.T                        # (n, G_nz)
+    Sr_fin = Z.T @ r_fin                               # (m, G_nz)
+    Q_fin = np.einsum("ng,ng->g", r_fin, r_fin) - np.sum(w * (Sr_fin * Sr_fin), axis=0)
+    Q_fin = np.maximum(Q_fin, 0.0)
+    sigma2 = Q_fin / fac                               # (G_nz,)
+
+    xtvix_inv = np.linalg.inv(xtvix)                   # (G_nz, p, p)
+    V_nz = sigma2[:, None, None] * xtvix_inv           # (G_nz, p, p) — exact OLS/GLS cov
+
+    # Joint observed Hessian Schur-complement adjustment for interior optima (matches
+    # statsmodels MixedLM.cov_params()[:p, :p] on both balanced and unbalanced designs).
+    interior = (~at_boundary) & (Q_fin > 1e-30)
+    if interior.any():
+        ii = np.flatnonzero(interior)
+        a_i = a[:, ii]
+        a2 = a_i * a_i
+        a3 = a2 * a_i
+        Sr_i = Sr_fin[:, ii]
+        Q_i = Q_fin[ii]
+        V_gls_i = V_nz[ii]
+        xtvix_inv_i = xtvix_inv[ii]
+
+        hess_fere = -(fac / Q_i)[:, None] * ((a2 * Sr_i).T @ SX)           # (k, p)
+        B = np.sum(a2 * (Sr_i * Sr_i), axis=0)
+        D_val = 2.0 * np.sum((ni[:, None] * a3) * (Sr_i * Sr_i), axis=0)
+        hess_re = (0.5 * np.sum((ni[:, None] * a_i) ** 2, axis=0)
+                   - 0.5 * fac * (D_val / Q_i - (B / Q_i) ** 2))
+        xtax = (a2.T @ SX_outer_flat).reshape(-1, p, p)
+        F_mat = ((2.0 * ni[:, None] * a3).T @ SX_outer_flat).reshape(-1, p, p)
+        QL = xtvix_inv_i @ xtax
+        tr_QL2 = np.einsum("gij,gji->g", QL, QL)
+        tr_invF = np.einsum("gij,gji->g", xtvix_inv_i, F_mat)
+        hess_re = hess_re + 0.5 * (tr_QL2 - tr_invF)
+
+        u = np.einsum("gij,gj->gi", V_gls_i, hess_fere)                    # (k, p)
+        s_schur = hess_re + np.einsum("gi,gi->g", hess_fere, u)
+        neg_def = np.isfinite(s_schur) & (s_schur < -1e-12)
+        if neg_def.any():
+            jj = ii[neg_def]
+            u_ok = u[neg_def]
+            s_ok = s_schur[neg_def]
+            V_nz[jj] = V_gls_i[neg_def] + (u_ok[:, :, None] * u_ok[:, None, :]) / (-s_ok)[:, None, None]
+
+    beta_out[nz_idx] = beta_nz
+    V_out[nz_idx] = V_nz
+    return beta_out, V_out
+
+
+def _wald_batch(beta: np.ndarray, V: np.ndarray, contrast: np.ndarray, df: float):
+    """Vectorized two-sided Wald t-test of ``contrast · beta = 0`` across a batch of features."""
+    from scipy.stats import t as t_dist
+
+    c = np.asarray(contrast, dtype=float)
+    eff = beta @ c                                     # (G,)
+    var = np.einsum("i,gij,j->g", c, V, c)             # (G,)
+    good = np.isfinite(var) & (var > 0.0)
+    se = np.full(eff.shape, np.nan, dtype=float)
+    tv = np.full(eff.shape, np.nan, dtype=float)
+    pv = np.full(eff.shape, np.nan, dtype=float)
+    if good.any():
+        se[good] = np.sqrt(var[good])
+        tv[good] = eff[good] / se[good]
+        pv[good] = 2.0 * t_dist.sf(np.abs(tv[good]), df)
+    return eff, se, tv, pv
+
+
+def _wald_joint_batch(beta: np.ndarray, V: np.ndarray, R: np.ndarray, df_den: float):
+    """Vectorized joint Wald F-test of ``R · beta = 0`` across a batch of features."""
+    from scipy.stats import f as f_dist
+
+    G = beta.shape[0]
+    p_out = np.full(G, np.nan, dtype=float)
+    R = np.atleast_2d(np.asarray(R, dtype=float))
+    if R.size == 0 or G == 0:
+        return p_out
+    q = int(np.linalg.matrix_rank(R))
+    if q == 0:
+        return p_out
+    rb = beta @ R.T                                    # (G, q)
+    mid = np.einsum("ai,gij,bj->gab", R, V, R)         # (G, q, q)
+    # Solve batched; fall back per-feature only if a singular slice trips the batch solve.
+    try:
+        sol = np.linalg.solve(mid, rb[..., None])[..., 0]
+        stat = np.einsum("gq,gq->g", rb, sol) / q
+        good = np.isfinite(stat) & (stat >= 0.0)
+        if good.any():
+            p_out[good] = f_dist.sf(stat[good], q, df_den)
+    except np.linalg.LinAlgError:
+        for i in range(G):
+            try:
+                sol_i = np.linalg.solve(mid[i], rb[i])
+            except np.linalg.LinAlgError:
+                continue
+            st = float(rb[i] @ sol_i) / q
+            if np.isfinite(st) and st >= 0.0:
+                p_out[i] = float(f_dist.sf(st, q, df_den))
+    return p_out
+
+
 def nested_mixed_model(X: np.ndarray, group, compartment, subject, group_a: str, group_b: str,
                        ids=None, id_col: str = "mz", compartments=None,
                        min_subjects_per_group: int = 2, df_method: str = "bw",
@@ -405,7 +642,10 @@ def nested_mixed_model(X: np.ndarray, group, compartment, subject, group_a: str,
 
     The subject random intercept is what makes the three compartments of one nerve count as
     one nerve. Without it the model would treat 27 profiles as 27 independent samples and
-    reproduce the pseudoreplication it exists to prevent.
+    reproduce the pseudoreplication it exists to prevent. When only a single compartment is
+    selected (one observation per subject), subject variance and residual variance are
+    confounded, so the design is routed cleanly to a subject-level two-sample t-test rather
+    than an unidentifiable random-intercept fit.
 
     Per feature the model yields, via Wald contrasts on the fixed effects:
 
@@ -420,20 +660,17 @@ def nested_mixed_model(X: np.ndarray, group, compartment, subject, group_a: str,
     ``q_group``, ``q__<c>``), because they answer different questions and are reported
     separately. Denominator df follow :func:`_bw_dfs` unless ``df_method='z'``.
 
-    Features whose model fails to converge, or whose surviving rows can't estimate the design
-    (a group short of ``min_subjects_per_group`` subjects, or a compartment gone), come back
-    all-NaN with ``converged=False`` and are excluded from every BH denominator.
+    Features whose surviving rows can't estimate the design (a group short of
+    ``min_subjects_per_group`` subjects, or a compartment gone) come back all-NaN with
+    ``converged=False`` and are excluded from every BH denominator. Features whose
+    between-subject variance hits the 0 boundary are retained cleanly at their REML/OLS
+    boundary fit.
 
     ``df.attrs`` records ``compartments``, ``ref_compartment``, ``n_subjects``,
     ``n_observations``, ``df_between``, ``df_within``, ``test`` and ``n_testable``.
     """
     import pandas as pd
-    try:
-        import statsmodels.api as sm
-    except ImportError as exc:                  # pragma: no cover - hard dependency
-        raise ImportError(
-            "the nested mixed model needs statsmodels; install it with "
-            "`uv pip install statsmodels` (it ships with SMILE-MSI by default)") from exc
+    from scipy.stats import t as t_dist
 
     X = np.atleast_2d(np.asarray(X, dtype=float))
     group = np.asarray(group, dtype=object)
@@ -470,6 +707,7 @@ def nested_mixed_model(X: np.ndarray, group, compartment, subject, group_a: str,
     comp_idx = np.array([comp_pos[str(c)] for c in compartment], dtype=int)
     n_fixed = 1 + 1 + 2 * (n_comp - 1)
     tau = _fold_tau(raw) if raw is not None and raw.size else 1.0
+    min_sub = max(2, int(min_subjects_per_group))
 
     # Contrast vectors over the fixed-effect columns of _nested_design.
     #   [0] intercept · [1] group · [2 : 2+K-1] comp dummies · [2+K-1 : ] interactions
@@ -495,68 +733,148 @@ def nested_mixed_model(X: np.ndarray, group, compartment, subject, group_a: str,
             cols[f"{pre}__{c}"] = np.full(nfeat, np.nan)
     converged = np.zeros(nfeat, dtype=bool)
     df_between = df_within = np.nan
+    used_single_comp_ttest = False
+    used_lmm = False
 
-    for j in range(nfeat):
-        y = X[:, j]
-        ok = np.isfinite(y)
-        if ok.sum() < 3:
+    # Group features by their finite-observation pattern so features sharing a complete (or
+    # identical missing) mask are solved together in one batched REML / t-test pass.
+    fin = np.isfinite(X)                                   # (n_obs, nfeat)
+    if nfeat > 0:
+        all_fin = fin.all(axis=0)
+        groups_by_mask: dict[bytes, tuple[np.ndarray, list[int]]] = {}
+        if all_fin.any():
+            full_mask = np.ones(X.shape[0], dtype=bool)
+            groups_by_mask[full_mask.tobytes()] = (full_mask, np.flatnonzero(all_fin).tolist())
+        for j in np.flatnonzero(~all_fin):
+            m = fin[:, j]
+            key = m.tobytes()
+            entry = groups_by_mask.get(key)
+            if entry is None:
+                groups_by_mask[key] = (m, [int(j)])
+            else:
+                entry[1].append(int(j))
+    else:
+        groups_by_mask = {}
+
+    subj_str = np.array([str(s) for s in subject], dtype=object)
+
+    for ok, feat_idx_list in groups_by_mask.values():
+        n_ok = int(ok.sum())
+        if n_ok < 3:
             continue
-        yj, gj, cj, sj = y[ok], group_bin[ok], comp_idx[ok], subject[ok]
+        gj, cj, sj = group_bin[ok], comp_idx[ok], subj_str[ok]
         # Estimability: both groups need enough SUBJECTS (not rows — three compartments of one
         # nerve are one nerve), and every modelled compartment must still be present.
-        subs_a = {s for s, g in zip(sj, gj) if g == 0.0}
-        subs_b = {s for s, g in zip(sj, gj) if g == 1.0}
-        if min(len(subs_a), len(subs_b)) < max(2, int(min_subjects_per_group)):
+        subs_a = set(sj[gj == 0.0])
+        subs_b = set(sj[gj == 1.0])
+        if min(len(subs_a), len(subs_b)) < min_sub:
             continue
-        if len({int(k) for k in cj}) < n_comp:
+        if np.unique(cj).size < n_comp:
             continue
         D = _nested_design(gj, cj, n_comp)
         if np.linalg.matrix_rank(D) < D.shape[1]:
             continue                                       # collinear (e.g. a group×comp cell empty)
-        n_sub = len({str(s) for s in sj})
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")            # convergence / singular-RE chatter
-                res = sm.MixedLM(yj, D, groups=sj).fit(reml=True)
-        except Exception:  # noqa: BLE001 — a single ill-conditioned feature must not kill the run
-            continue
-        if not bool(getattr(res, "converged", True)):
-            continue
-        beta = np.asarray(res.fe_params, dtype=float)
-        # cov_params() spans fixed effects AND the random-effect variance parameters; the Wald
-        # contrasts touch fixed effects only, so take the leading block.
-        V = np.asarray(res.cov_params(), dtype=float)[:n_fixed, :n_fixed]
-        if beta.size != n_fixed or not np.all(np.isfinite(V)):
+        uniq_subs, subj_inv = np.unique(sj, return_inverse=True)
+        n_sub = int(uniq_subs.size)
+        if n_ok <= n_fixed:
             continue
 
-        dfb, dfw = _bw_dfs(int(ok.sum()), n_sub, n_fixed)
+        fidx = np.asarray(feat_idx_list, dtype=int)
+        Y_batch = X[np.ix_(ok, fidx)]                      # (n_ok, G_batch)
+
+        dfb, dfw = _bw_dfs(n_ok, n_sub, n_fixed)
         if df_method == "z":
             dfb = dfw = _DF_INF
         df_between, df_within = dfb, dfw
 
-        cols["p_interaction"][j] = (_wald_joint(beta, V, R_inter, dfw)
-                                    if n_comp > 1 else np.nan)
-        eff, se, _t, p = _wald(beta, V, c_group, dfb)
-        cols["effect_group"][j], cols["se_group"][j], cols["p_group"][j] = eff, se, p
-        for k, cname in enumerate(compartments):
-            eff, se, tv, p = _wald(beta, V, simple[k], dfb)
-            cols[f"effect__{cname}"][j] = eff
-            cols[f"se__{cname}"][j] = se
-            cols[f"t__{cname}"][j] = tv
-            cols[f"p__{cname}"][j] = p
-            sel = ok & (comp_idx == k)
-            cols[f"n_A__{cname}"][j] = len({s for s, g, m in zip(subject, group_bin, sel)
-                                            if m and g == 0.0})
-            cols[f"n_B__{cname}"][j] = len({s for s, g, m in zip(subject, group_bin, sel)
-                                            if m and g == 1.0})
+        # Bug 1 fix: when only 1 compartment is present and each subject has 1 observation,
+        # random-intercept variance and residual variance are completely confounded (Z = I).
+        # Route directly to the exact subject-level two-sample Student t-test (OLS y ~ group).
+        if n_comp == 1 and n_ok == n_sub:
+            used_single_comp_ttest = True
+            ya = Y_batch[gj == 0.0]
+            yb = Y_batch[gj == 1.0]
+            na_c, nb_c = ya.shape[0], yb.shape[0]
+            ma = ya.mean(axis=0)
+            mb = yb.mean(axis=0)
+            eff = mb - ma
+            ssa = np.sum((ya - ma) ** 2, axis=0)
+            ssb = np.sum((yb - mb) ** 2, axis=0)
+            s2_pool = (ssa + ssb) / float(na_c + nb_c - 2)
+            var_eff = s2_pool * (1.0 / na_c + 1.0 / nb_c)
+            good_v = np.isfinite(var_eff) & (var_eff > 0.0)
+            se = np.full(fidx.size, np.nan, dtype=float)
+            tv = np.full(fidx.size, np.nan, dtype=float)
+            pv = np.full(fidx.size, np.nan, dtype=float)
+            if good_v.any():
+                se[good_v] = np.sqrt(var_eff[good_v])
+                tv[good_v] = eff[good_v] / se[good_v]
+                pv[good_v] = 2.0 * t_dist.sf(np.abs(tv[good_v]), dfb)
+            cname = compartments[0]
+            cols["effect_group"][fidx] = eff
+            cols["se_group"][fidx] = se
+            cols["p_group"][fidx] = pv
+            cols[f"effect__{cname}"][fidx] = eff
+            cols[f"se__{cname}"][fidx] = se
+            cols[f"t__{cname}"][fidx] = tv
+            cols[f"p__{cname}"][fidx] = pv
+            cols[f"n_A__{cname}"][fidx] = len(subs_a)
+            cols[f"n_B__{cname}"][fidx] = len(subs_b)
             if raw is not None:
-                ra = raw[sel & (group_bin == 0.0), j]
-                rb = raw[sel & (group_bin == 1.0), j]
-                ra, rb = ra[np.isfinite(ra)], rb[np.isfinite(rb)]
-                if ra.size and rb.size:
-                    cols[f"log2_fc__{cname}"][j] = float(
-                        np.log2((rb.mean() + tau) / (ra.mean() + tau)))
-        converged[j] = True
+                sel_a = ok & (comp_idx == 0) & (group_bin == 0.0)
+                sel_b = ok & (comp_idx == 0) & (group_bin == 1.0)
+                ra = raw[np.ix_(sel_a, fidx)]
+                rb = raw[np.ix_(sel_b, fidx)]
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    ma_r = np.nanmean(ra, axis=0)
+                    mb_r = np.nanmean(rb, axis=0)
+                ok_r = np.isfinite(ma_r) & np.isfinite(mb_r)
+                if ok_r.any():
+                    cols[f"log2_fc__{cname}"][fidx[ok_r]] = np.log2(
+                        (mb_r[ok_r] + tau) / (ma_r[ok_r] + tau))
+            converged[fidx] = True
+            continue
+
+        used_lmm = True
+        beta, V = _reml_batch_fit(Y_batch, D, subj_inv, n_sub)
+        good_fit = np.all(np.isfinite(beta), axis=1) & np.all(np.isfinite(V), axis=(1, 2))
+        if not good_fit.any():
+            continue
+        fidx_ok = fidx[good_fit]
+        beta_ok = beta[good_fit]
+        V_ok = V[good_fit]
+
+        if n_comp > 1:
+            cols["p_interaction"][fidx_ok] = _wald_joint_batch(beta_ok, V_ok, R_inter, dfw)
+        eff_g, se_g, _tg, p_g = _wald_batch(beta_ok, V_ok, c_group, dfb)
+        cols["effect_group"][fidx_ok] = eff_g
+        cols["se_group"][fidx_ok] = se_g
+        cols["p_group"][fidx_ok] = p_g
+
+        for k, cname in enumerate(compartments):
+            eff_c, se_c, t_c, p_c = _wald_batch(beta_ok, V_ok, simple[k], dfb)
+            cols[f"effect__{cname}"][fidx_ok] = eff_c
+            cols[f"se__{cname}"][fidx_ok] = se_c
+            cols[f"t__{cname}"][fidx_ok] = t_c
+            cols[f"p__{cname}"][fidx_ok] = p_c
+            sel = ok & (comp_idx == k)
+            sel_a = sel & (group_bin == 0.0)
+            sel_b = sel & (group_bin == 1.0)
+            cols[f"n_A__{cname}"][fidx_ok] = len(set(subj_str[sel_a]))
+            cols[f"n_B__{cname}"][fidx_ok] = len(set(subj_str[sel_b]))
+            if raw is not None:
+                ra = raw[np.ix_(sel_a, fidx_ok)]
+                rb = raw[np.ix_(sel_b, fidx_ok)]
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    ma_r = np.nanmean(ra, axis=0)
+                    mb_r = np.nanmean(rb, axis=0)
+                ok_r = np.isfinite(ma_r) & np.isfinite(mb_r)
+                if ok_r.any():
+                    cols[f"log2_fc__{cname}"][fidx_ok[ok_r]] = np.log2(
+                        (mb_r[ok_r] + tau) / (ma_r[ok_r] + tau))
+        converged[fidx_ok] = True
 
     data = {id_col: ids, "converged": converged}
     data.update(cols)
@@ -574,8 +892,12 @@ def nested_mixed_model(X: np.ndarray, group, compartment, subject, group_a: str,
             q[ok] = _bh_fdr(p[ok])
         df[qcol] = q
 
-    df.attrs["test"] = ("linear mixed model  y ~ group * compartment + (1 | subject), "
-                        f"Wald contrasts on {'between-within' if df_method == 'bw' else 'normal'} df")
+    if used_single_comp_ttest and not used_lmm:
+        df.attrs["test"] = ("subject-level two-sample t-test (1 compartment; "
+                            f"{'between-within' if df_method == 'bw' else 'normal'} df)")
+    else:
+        df.attrs["test"] = ("linear mixed model  y ~ group * compartment + (1 | subject), "
+                            f"Wald contrasts on {'between-within' if df_method == 'bw' else 'normal'} df")
     df.attrs["compartments"] = compartments
     df.attrs["ref_compartment"] = compartments[0]
     df.attrs["a_label"], df.attrs["b_label"] = group_a, group_b

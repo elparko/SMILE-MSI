@@ -19,11 +19,24 @@ lipid annotation downstream.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 
 from .constants import DEFAULT_TOL_PPM
+
+_NUMBA_CACHE: dict = {}
+
+
+def _get_njit():
+    if "njit" not in _NUMBA_CACHE:
+        try:
+            from numba import njit
+            _NUMBA_CACHE["njit"] = njit
+        except Exception:  # noqa: BLE001
+            _NUMBA_CACHE["njit"] = None
+    return _NUMBA_CACHE["njit"]
 
 
 # --------------------------------------------------------------------------- #
@@ -167,7 +180,7 @@ def _cluster(scores, k, random_state):
 
 def segment(ds, peaks, n_clusters: int = 6, tol_ppm: float = DEFAULT_TOL_PPM, norm: str = "tic",
             n_components: int = 10, log1p: bool = True, random_state: int = 0,
-            mask=None) -> Segmentation:
+            mask=None, compute_silhouette: bool = True) -> Segmentation:
     """Partition the tissue into ``n_clusters`` molecularly distinct regions.
 
     PCA (Pearson 1901, doi:10.1080/14786440109462720) embedding then k-means
@@ -178,7 +191,8 @@ def segment(ds, peaks, n_clusters: int = 6, tol_ppm: float = DEFAULT_TOL_PPM, no
     scores, ev = _embed(ds, peaks, tol_ppm, norm, n_components, log1p, random_state, mask=mask)
     k = int(min(n_clusters, scores.shape[0]))
     labels = _cluster(scores, k, random_state)
-    sil = _silhouette(scores, labels)
+    sil = (_silhouette(scores, labels, sample=4000, random_state=random_state)
+           if compute_silhouette else float("nan"))
     return _seg_result(ds, peaks, labels, mask, k, ev, sil)
 
 
@@ -217,7 +231,8 @@ def auto_segment(ds, peaks, k_range=range(2, 9), tol_ppm: float = DEFAULT_TOL_PP
 
 def subcluster(ds, peaks, pixel_mask, n_clusters: int = 2, tol_ppm: float = DEFAULT_TOL_PPM,
                norm: str = "tic", n_components: int = 10, log1p: bool = True,
-               random_state: int = 0, metric: str = "euclidean"):
+               random_state: int = 0, metric: str = "euclidean",
+               compute_silhouette: bool = True):
     """Re-cluster *only* the pixels in ``pixel_mask`` — the embedding is re-fit on that
     subset, so structure that was washed out at the global level (the SCiLS
     "drill into a region" workflow) is revealed. ``metric`` matches the parent
@@ -234,7 +249,9 @@ def subcluster(ds, peaks, pixel_mask, n_clusters: int = 2, tol_ppm: float = DEFA
     scores, _ = _transform(X, metric, n_components, log1p, random_state)
     k = int(min(n_clusters, X.shape[0]))
     labels = _cluster(scores, k, random_state)
-    return labels, _silhouette(scores, labels)
+    sil = (_silhouette(scores, labels, sample=4000, random_state=random_state)
+           if compute_silhouette else float("nan"))
+    return labels, sil
 
 
 # --------------------------------------------------------------------------- #
@@ -671,15 +688,21 @@ def joint_segmentation_at(datasets, jh: JointHierarchy, n_clusters: int,
 def _grid_edges(ds):
     """Undirected 4-neighbour adjacency between acquired pixels as (ei, ej) arrays."""
     rows, cols = ds._pixel_rows_cols()
-    lookup = {(int(r), int(c)): i for i, (r, c) in enumerate(zip(rows, cols))}
-    ei, ej = [], []
-    for (r, c), i in lookup.items():
-        for nbr in ((r, c + 1), (r + 1, c)):
-            j = lookup.get(nbr)
-            if j is not None:
-                ei.append(i)
-                ej.append(j)
-    return np.asarray(ei, int), np.asarray(ej, int)
+    rows = np.asarray(rows, dtype=np.int64)
+    cols = np.asarray(cols, dtype=np.int64)
+    if rows.size == 0:
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    H = max(int(ds.height), int(rows.max()) + 1)
+    W = max(int(ds.width), int(cols.max()) + 1)
+    idx_grid = np.full((H, W), -1, dtype=np.int64)
+    idx_grid[rows, cols] = np.arange(rows.size, dtype=np.int64)
+    a_h, b_h = idx_grid[:, :-1], idx_grid[:, 1:]
+    m_h = (a_h >= 0) & (b_h >= 0)
+    a_v, b_v = idx_grid[:-1, :], idx_grid[1:, :]
+    m_v = (a_v >= 0) & (b_v >= 0)
+    ei = np.concatenate([a_h[m_h], a_v[m_v]]).astype(int, copy=False)
+    ej = np.concatenate([b_h[m_h], b_v[m_v]]).astype(int, copy=False)
+    return ei, ej
 
 
 def detect_samples(ds, rel_threshold: float = 0.10, min_frac: float = 0.004,
@@ -839,23 +862,40 @@ def spatial_autocorrelation(ds, peaks, tol_ppm: float = DEFAULT_TOL_PPM, norm: s
     import pandas as pd
 
     X = feature_matrix(ds, peaks, tol_ppm=tol_ppm, norm=norm)
-    ei, ej = _grid_edges(ds)
-    n, E = X.shape[0], len(ei)
-    P = X.shape[1]
+    rows, cols = ds._pixel_rows_cols()
+    rows = np.asarray(rows, dtype=np.int64)
+    cols = np.asarray(cols, dtype=np.int64)
+    n, P = X.shape
+    if n == 0:
+        E = 0
+        H = W = 0
+    else:
+        H = max(int(ds.height), int(rows.max()) + 1)
+        W = max(int(ds.width), int(cols.max()) + 1)
+        valid = np.zeros((H, W), dtype=bool)
+        valid[rows, cols] = True
+        E = int((valid[:, :-1] & valid[:, 1:]).sum()) + int((valid[:-1, :] & valid[1:, :]).sum())
     Z = X - X.mean(axis=0, keepdims=True)
     denom = (Z * Z).sum(axis=0)
-    if E == 0:
+    if E == 0 or P == 0:
         morans = np.zeros(P)
     else:
-        # Chunk over ions. Computing ``(Z[ei] * Z[ej]).sum(axis=0)`` in one shot allocates two
-        # E x P fancy-index copies plus their product: for 2000 candidates over a 60k-pixel
-        # slide that is ~8 GB of transients, which swaps and reads to the user as a hang.
-        # Per chunk the transient is E x CHUNK instead, and each chunk is a cancellation point.
+        # Shifted 2D grid slices: off-tissue cells stay 0.0 so only acquired-acquired
+        # 4-neighbour pairs contribute. Reuses one bounded (H, W, chunk) buffer across
+        # chunks instead of allocating E x P fancy-index pair copies.
         num = np.empty(P, dtype=np.float64)
-        chunk = max(1, int(_MORANS_CHUNK_BYTES // max(1, E * 8 * 3)))
+        chunk = max(1, min(P, int(_MORANS_CHUNK_BYTES // max(1, H * W * 8 * 2))))
+        grid = np.zeros((H, W, chunk), dtype=np.float64)
         for s in range(0, P, chunk):
             e = min(P, s + chunk)
-            num[s:e] = (Z[ei, s:e] * Z[ej, s:e]).sum(axis=0)
+            g = grid[:, :, :e - s]
+            g[rows, cols, :] = Z[:, s:e]
+            acc = np.zeros(e - s, dtype=np.float64)
+            if W > 1:
+                acc += np.einsum("ijk,ijk->k", g[:, :-1, :], g[:, 1:, :])
+            if H > 1:
+                acc += np.einsum("ijk,ijk->k", g[:-1, :, :], g[1:, :, :])
+            num[s:e] = acc
             if progress is not None:
                 progress(e, P)
         # flat columns (denom == 0, e.g. baseline ripples) have undefined Moran's → 0
@@ -941,6 +981,95 @@ def hotspot_fraction(ds, peaks, tol_ppm: float = DEFAULT_TOL_PPM, reduce: str = 
 CHAOS_MIN_PIXELS = 4
 
 
+def _chaos_uf_sweep_impl(v, rows, cols, H, W, levels, parent):
+    """Bright-to-dim union-find sweep counting 4-connected components at each level (strict ``>``)."""
+    nlev = levels.shape[0]
+    n_pix = v.shape[0]
+    buckets = np.full(n_pix, -1, dtype=np.int32)
+    counts = np.zeros(nlev, dtype=np.int32)
+    low = levels[0]
+    for p in range(n_pix):
+        val = v[p]
+        if val <= low:
+            continue
+        lo = 0
+        hi = nlev - 1
+        while lo < hi:
+            mid = (lo + hi + 1) >> 1
+            if val > levels[mid]:
+                lo = mid
+            else:
+                hi = mid - 1
+        buckets[p] = lo
+        counts[lo] += 1
+
+    offsets = np.zeros(nlev + 1, dtype=np.int32)
+    for b in range(nlev):
+        offsets[b + 1] = offsets[b] + counts[b]
+    total_active = offsets[nlev]
+    if total_active == 0:
+        return 0
+
+    order = np.empty(total_active, dtype=np.int32)
+    cursor = offsets[:nlev].copy()
+    for p in range(n_pix):
+        b = buckets[p]
+        if b >= 0:
+            order[cursor[b]] = p
+            cursor[b] += 1
+
+    n_comp = 0
+    total_objs = 0
+    for b in range(nlev - 1, -1, -1):
+        start = offsets[b]
+        end = offsets[b + 1]
+        for idx in range(start, end):
+            p = order[idx]
+            r = rows[p]
+            c = cols[p]
+            u = r * W + c
+            if parent[u] != -1:
+                continue
+            parent[u] = u
+            n_comp += 1
+            for d in range(4):
+                if d == 0:
+                    nr, nc = r - 1, c
+                elif d == 1:
+                    nr, nc = r + 1, c
+                elif d == 2:
+                    nr, nc = r, c - 1
+                else:
+                    nr, nc = r, c + 1
+                if 0 <= nr < H and 0 <= nc < W:
+                    nb = nr * W + nc
+                    if parent[nb] != -1:
+                        ru = u
+                        while parent[ru] != ru:
+                            parent[ru] = parent[parent[ru]]
+                            ru = parent[ru]
+                        rnb = nb
+                        while parent[rnb] != rnb:
+                            parent[rnb] = parent[parent[rnb]]
+                            rnb = parent[rnb]
+                        if ru != rnb:
+                            parent[rnb] = ru
+                            n_comp -= 1
+        total_objs += n_comp
+
+    for idx in range(total_active):
+        p = order[idx]
+        parent[rows[p] * W + cols[p]] = -1
+    return total_objs
+
+
+def _get_chaos_uf_sweep():
+    if "chaos_uf" not in _NUMBA_CACHE:
+        njit = _get_njit()
+        _NUMBA_CACHE["chaos_uf"] = njit(cache=True)(_chaos_uf_sweep_impl) if njit is not None else None
+    return _NUMBA_CACHE["chaos_uf"]
+
+
 def spatial_chaos(ds, peaks, tol_ppm: float = DEFAULT_TOL_PPM, norm: str = "tic",
                   nlevels: int = 30, hotspot_pct: float = 99.0):
     """Per-peak **measure of spatial chaos** ρ via the level-sets method (Alexandrov &
@@ -961,19 +1090,40 @@ def spatial_chaos(ds, peaks, tol_ppm: float = DEFAULT_TOL_PPM, norm: str = "tic"
     Returns an ndarray aligned to ``peaks``; a peak with fewer than :data:`CHAOS_MIN_PIXELS`
     non-zero pixels is scored ``nan`` (no meaningful morphology).
     """
-    from scipy import ndimage
-
     X = feature_matrix(ds, peaks, tol_ppm=tol_ppm, norm=norm)
     n_pix, n_peaks = X.shape
     out = np.full(n_peaks, np.nan)
     if n_pix == 0:
         return out
     rows, cols = ds._pixel_rows_cols()
-    conn = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int)   # 4-connectivity
+    rows = np.asarray(rows, dtype=np.int64)
+    cols = np.asarray(cols, dtype=np.int64)
     levels = np.linspace(0.0, 1.0, int(nlevels) + 2)[1:-1]          # nlevels thresholds in (0, 1)
     nlev = len(levels)
     if nlev == 0:
         return out
+    H = max(int(ds.height), int(rows.max()) + 1)
+    W = max(int(ds.width), int(cols.max()) + 1)
+    uf_sweep = _get_chaos_uf_sweep()
+    if uf_sweep is not None:
+        parent = np.full(H * W, -1, dtype=np.int32)
+        for j in range(n_peaks):
+            col = X[:, j]
+            nz = col > 0
+            sum_nz = int(nz.sum())
+            if sum_nz < CHAOS_MIN_PIXELS:
+                continue                                           # stays nan: no morphology
+            hot = float(np.percentile(col[nz], hotspot_pct))
+            if hot <= 0:
+                continue
+            v = np.clip(col / hot, 0.0, 1.0).astype(np.float64, copy=False)
+            total_objs = int(uf_sweep(v, rows, cols, H, W, levels, parent))
+            out[j] = 1.0 - total_objs / (sum_nz * nlev)
+        return out
+
+    from scipy import ndimage
+
+    conn = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int)   # 4-connectivity
     for j in range(n_peaks):
         col = X[:, j]
         nz = col > 0
@@ -984,7 +1134,7 @@ def spatial_chaos(ds, peaks, tol_ppm: float = DEFAULT_TOL_PPM, norm: str = "tic"
         if hot <= 0:
             continue
         v = np.clip(col / hot, 0.0, 1.0)
-        grid = np.zeros((ds.height, ds.width), dtype=float)        # off-tissue cells stay 0 → excluded
+        grid = np.zeros((H, W), dtype=float)                       # off-tissue cells stay 0 → excluded
         grid[rows, cols] = v
         total_objs = 0
         for lev in levels:
@@ -1364,9 +1514,15 @@ def find_coherent_features(ds, *, snr: float = 3.0, min_rel_intensity: float = 0
                             sf.n_detected)
 
 
-def _silhouette(scores, labels):
+def _silhouette(scores, labels, sample: int | None = None, random_state: int = 0):
     from sklearn.metrics import silhouette_score
 
+    labels = np.asarray(labels)
+    if sample is not None and scores.shape[0] > int(sample):
+        rng = np.random.default_rng(random_state)
+        sub = rng.choice(scores.shape[0], size=int(sample), replace=False)
+        scores = scores[sub]
+        labels = labels[sub]
     if len(np.unique(labels)) < 2:
         return float("nan")
     try:
@@ -1411,22 +1567,31 @@ def discriminating_features(ds, labels, peaks, tol_ppm: float = DEFAULT_TOL_PPM,
     # intensities, so "present" means measurably above background — not merely nonzero.
     nz = X[X > 0]
     floor = float(np.percentile(nz, 5)) if nz.size else 0.0
+    uniq = np.unique(labels)
     out = {}
-    for cl in np.unique(labels):
-        inmask = labels == cl
-        if inmask.sum() == 0 or (~inmask).sum() == 0:
+    if uniq.size < 2:
+        return out
+    # Rank each ion ONCE in float64 across all pixels, then accumulate per-cluster rank sums.
+    gidx = np.searchsorted(uniq, labels).astype(np.int64)
+    counts = np.bincount(gidx, minlength=uniq.size)
+    X64 = np.ascontiguousarray(X, dtype=np.float64)
+    rank_sums, tie_terms, has_nan = _rank_sum_groups(X64, gidx, int(uniq.size))
+    N = int(X64.shape[0])
+    tau = floor if floor > 0 else 1.0
+    for gi, cl in enumerate(uniq):
+        nb = int(counts[gi])
+        na = N - nb
+        if nb == 0 or na == 0:
             continue
+        inmask = gidx == gi
+        auc, p = _mwu_from_rank_sums(
+            rank_sums[gi], tie_terms, has_nan, na, nb,
+            XA=X64[~inmask] if min(na, nb) <= 8 else None,
+            XB=X64[inmask] if min(na, nb) <= 8 else None,
+        )
         Xin, Xout = X[inmask], X[~inmask]
-        # _auc_mwu(A, B) returns AUC high in B (its 2nd arg), so pass the cluster
-        # ("in") group second → AUC > 0.5 means enriched in the cluster, matching
-        # the docstring and the log2_fc direction below.
-        auc, p = _auc_mwu(Xout, Xin)
         mi, mo = Xin.mean(0), Xout.mean(0)
         present = (Xin > floor).mean(0) >= present_frac   # detected across the region
-        # signed log2 fold-change with a data-scaled pseudocount (the same noise floor)
-        # so a pair of sub-floor means gives log2 FC ≈ 0 rather than a spurious ratio
-        # (cf. KNOWN_ISSUES.md artifact #2); + = enriched in the cluster, − = depleted.
-        tau = floor if floor > 0 else 1.0
         log2_fc = np.log2((mi + tau) / (mo + tau))
         df = pd.DataFrame({"mz": peaks, "AUC": auc, "p_value": p, "q_value": _bh_fdr(p),
                            "log2_fc": log2_fc, "mean_in": mi, "mean_out": mo,
@@ -1801,36 +1966,151 @@ def _two_group_table(X, a, b, id_col, ids, a_label, b_label, samples, method, ef
     return df
 
 
+def _rank_sum_groups_impl(Y, gidx, n_groups):
+    """Rank every column of ``Y`` (float64) ONCE with average tie-handling and accumulate
+    1-based rank sums per group plus the tie correction sum ``Σ(t³ - t)``."""
+    N, P = Y.shape
+    rank_sums = np.zeros((n_groups, P), dtype=np.float64)
+    tie_terms = np.zeros(P, dtype=np.float64)
+    has_nan = np.zeros(P, dtype=np.bool_)
+    col = np.empty(N, dtype=np.float64)
+    for j in range(P):
+        nan_found = False
+        for i in range(N):
+            v = Y[i, j]
+            if math.isnan(v):
+                nan_found = True
+                break
+            col[i] = v
+        if nan_found:
+            has_nan[j] = True
+            continue
+        order = np.argsort(col)
+        tie_term = 0.0
+        i = 0
+        while i < N:
+            v0 = col[order[i]]
+            k = i + 1
+            while k < N and col[order[k]] == v0:
+                k += 1
+            t = k - i
+            avg_rank = 0.5 * (i + k + 1)
+            if t > 1:
+                tf = float(t)
+                tie_term += tf * (tf * tf - 1.0)
+            for m in range(i, k):
+                rank_sums[gidx[order[m]], j] += avg_rank
+            i = k
+        tie_terms[j] = tie_term
+    return rank_sums, tie_terms, has_nan
+
+
+def _get_rank_sum_groups():
+    if "rank_sum_groups" not in _NUMBA_CACHE:
+        njit = _get_njit()
+        _NUMBA_CACHE["rank_sum_groups"] = (
+            njit(cache=True)(_rank_sum_groups_impl) if njit is not None else None
+        )
+    return _NUMBA_CACHE["rank_sum_groups"]
+
+
+def _rank_sum_groups(Y: np.ndarray, gidx: np.ndarray, n_groups: int):
+    """Rank each column of ``Y`` once in float64 and return ``(rank_sums, tie_terms, has_nan)``."""
+    Y64 = np.ascontiguousarray(Y, dtype=np.float64)
+    gidx64 = np.ascontiguousarray(gidx, dtype=np.int64)
+    fn = _get_rank_sum_groups()
+    if fn is not None:
+        return fn(Y64, gidx64, int(n_groups))
+    # Pure-NumPy/SciPy fallback when Numba is unavailable
+    from scipy.stats import rankdata
+
+    N, P = Y64.shape
+    rank_sums = np.zeros((n_groups, P), dtype=np.float64)
+    tie_terms = np.zeros(P, dtype=np.float64)
+    has_nan = np.isnan(Y64).any(axis=0)
+    for j in range(P):
+        if has_nan[j]:
+            continue
+        col = Y64[:, j]
+        ranks = rankdata(col, method="average")
+        for g in range(n_groups):
+            rank_sums[g, j] = ranks[gidx64 == g].sum()
+        _, cnts = np.unique(col, return_counts=True)
+        ties = cnts[cnts > 1].astype(np.float64)
+        if ties.size:
+            tie_terms[j] = float(np.sum(ties * (ties * ties - 1.0)))
+    return rank_sums, tie_terms, has_nan
+
+
+def _mwu_from_rank_sums(rank_sum_b: np.ndarray, tie_terms: np.ndarray, has_nan: np.ndarray,
+                        na: int, nb: int, XA=None, XB=None):
+    """Compute rank-based AUC (high in B) and two-sided Mann-Whitney U p-values from
+    precomputed group-B rank sums and tie terms. Keeps SciPy's exact permutation test
+    when ``min(na, nb) <= 8`` and a column has no ties."""
+    from scipy.special import erfc
+
+    ncol = rank_sum_b.shape[0]
+    if na == 0 or nb == 0 or ncol == 0:
+        return np.full(ncol, np.nan), np.ones(ncol)
+    N = na + nb
+    na_f, nb_f, N_f = float(na), float(nb), float(N)
+    ub = rank_sum_b - nb_f * (nb_f + 1.0) / 2.0
+    auc = np.where(has_nan, np.nan, ub / (na_f * nb_f))
+
+    ua = na_f * nb_f - ub
+    u_max = np.maximum(ub, ua)
+    mu = na_f * nb_f / 2.0
+    s2 = (na_f * nb_f / 12.0) * ((N_f + 1.0) - tie_terms / (N_f * (N_f - 1.0)))
+    pval = np.ones(ncol, dtype=np.float64)
+    valid = (~has_nan) & (s2 > 0.0)
+    if valid.any():
+        z = (u_max[valid] - mu - 0.5) / np.sqrt(s2[valid])
+        pval[valid] = np.clip(erfc(z / math.sqrt(2.0)), 0.0, 1.0)
+
+    # SciPy's method='auto' uses the exact permutation null when min(na, nb) <= 8 and tie-free.
+    if min(na, nb) <= 8 and XA is not None and XB is not None:
+        exact_cols = np.flatnonzero((~has_nan) & (tie_terms == 0.0))
+        if exact_cols.size:
+            from scipy.stats import mannwhitneyu
+            for j in exact_cols:
+                try:
+                    res = mannwhitneyu(XB[:, j], XA[:, j], alternative="two-sided",
+                                       method="exact")
+                    p = float(res.pvalue)
+                    pval[j] = p if np.isfinite(p) else 1.0
+                except ValueError:
+                    pval[j] = 1.0
+
+    pval = np.where(np.isfinite(pval), pval, 1.0)
+    return auc, pval
+
+
 def _auc_mwu(XA: np.ndarray, XB: np.ndarray):
     """Rank-based AUC (high in B) + two-sided Mann-Whitney U p per feature column.
 
     ``AUC = U_B/(n_a·n_b)`` is the **exact** rank-based effect size regardless of n
-    (Bamber 1975; Hanley & McNeil 1982). The **p-value** is computed per column via
+    (Bamber 1975; Hanley & McNeil 1982). The **p-value** matches
     ``scipy.stats.mannwhitneyu(method='auto')`` — the exact permutation null when one
-    sample is small and tie-free (e.g. the sample-summarized replicate path, where the
-    old asymptotic normal approximation was anti-conservative: 3-vs-3 gave p=0.0495 vs an
-    exact 0.10), and the tie-corrected normal approximation **with continuity correction**
-    otherwise. Refs: Mann & Whitney (1947), doi:10.1214/aoms/1177730491.
+    sample is small (<= 8) and tie-free, and the tie-corrected normal approximation
+    **with continuity correction** otherwise. Refs: Mann & Whitney (1947),
+    doi:10.1214/aoms/1177730491.
     """
-    from scipy.stats import mannwhitneyu
-
     na, nb = XA.shape[0], XB.shape[0]
     ncol = XA.shape[1] if XA.ndim == 2 else XB.shape[1]
-    auc = np.full(ncol, np.nan)
-    pval = np.ones(ncol)
-    if na == 0 or nb == 0:
-        return auc, pval
-    for j in range(ncol):
-        a, b = XA[:, j], XB[:, j]
-        try:                                                   # U for group B → AUC high in B
-            res = mannwhitneyu(b, a, alternative="two-sided", method="auto",
-                               use_continuity=True)
-            ub, p = float(res.statistic), float(res.pvalue)
-        except ValueError:                                     # e.g. an all-NaN column
-            ub, p = float("nan"), 1.0
-        auc[j] = ub / (na * nb)
-        pval[j] = p if np.isfinite(p) else 1.0
-    return auc, pval
+    if na == 0 or nb == 0 or ncol == 0:
+        return np.full(ncol, np.nan), np.ones(ncol)
+    XA64 = np.asarray(XA, dtype=np.float64)
+    XB64 = np.asarray(XB, dtype=np.float64)
+    Y = np.vstack([XA64, XB64])
+    gidx = np.empty(na + nb, dtype=np.int64)
+    gidx[:na] = 0
+    gidx[na:] = 1
+    rank_sums, tie_terms, has_nan = _rank_sum_groups(Y, gidx, 2)
+    return _mwu_from_rank_sums(
+        rank_sums[1], tie_terms, has_nan, na, nb,
+        XA=XA64 if min(na, nb) <= 8 else None,
+        XB=XB64 if min(na, nb) <= 8 else None,
+    )
 
 
 def _ttest_p(XA: np.ndarray, XB: np.ndarray, equal_var: bool) -> np.ndarray:
@@ -2074,17 +2354,63 @@ def multigroup_features(ds, labels, peaks, tol_ppm: float = DEFAULT_TOL_PPM, nor
         def _vals(j):
             return [X[g, j] for g in groups]
 
-    stat = np.empty(X.shape[1]); pval = np.empty(X.shape[1]); topr = np.empty(X.shape[1], dtype=int)
-    for j in range(X.shape[1]):
-        vals = _vals(j)
-        try:
-            s, p = _test(*vals)
-        except ValueError:                       # identical values / empty group -> no variation
-            s, p = 0.0, 1.0
-        stat[j] = s if np.isfinite(s) else 0.0
-        pval[j] = p if np.isfinite(p) else 1.0
-        means = [v.mean() if len(v) else -np.inf for v in vals]
-        topr[j] = uniq[int(np.argmax(means))]
+    n_peaks = X.shape[1]
+    G = int(uniq.size)
+    if m in ("kruskal", "kw", "kruskal-wallis"):
+        from scipy.stats import chi2
+
+        stat = np.zeros(n_peaks, dtype=np.float64)
+        pval = np.ones(n_peaks, dtype=np.float64)
+        topr = np.empty(n_peaks, dtype=int)
+        if samples is not None:
+            counts = np.array([mt.shape[0] for mt in mats], dtype=np.int64)
+            means = np.vstack([mt.mean(axis=0) if mt.shape[0] else np.full(n_peaks, -np.inf)
+                               for mt in mats]) if G else np.empty((0, n_peaks))
+            if G:
+                topr = uniq[np.argmax(means, axis=0)]
+            if G >= 2 and np.all(counts > 0) and n_peaks > 0:
+                Y = np.vstack([np.asarray(mt, dtype=np.float64) for mt in mats])
+                gidx = np.repeat(np.arange(G, dtype=np.int64), counts)
+                rank_sums, tie_terms, has_nan = _rank_sum_groups(Y, gidx, G)
+                N = float(counts.sum())
+                denom_tie = 1.0 - tie_terms / (N * (N * N - 1.0)) if N > 1.0 else np.zeros(n_peaks)
+                valid = (~has_nan) & (denom_tie > 0.0)
+                if valid.any():
+                    ssbn = ((rank_sums[:, valid] ** 2) / counts[:, None]).sum(axis=0)
+                    H = ((12.0 / (N * (N + 1.0))) * ssbn - 3.0 * (N + 1.0)) / denom_tie[valid]
+                    p = chi2.sf(H, G - 1)
+                    stat[valid] = np.where(np.isfinite(H), H, 0.0)
+                    pval[valid] = np.where(np.isfinite(p), p, 1.0)
+        else:
+            gidx = np.searchsorted(uniq, labels).astype(np.int64)
+            counts = np.bincount(gidx, minlength=G).astype(np.int64)
+            if G:
+                means = np.vstack([X[g].mean(axis=0) if len(g) else np.full(n_peaks, -np.inf)
+                                   for g in groups])
+                topr = uniq[np.argmax(means, axis=0)]
+            if G >= 2 and np.all(counts > 0) and n_peaks > 0:
+                rank_sums, tie_terms, has_nan = _rank_sum_groups(X, gidx, G)
+                N = float(counts.sum())
+                denom_tie = 1.0 - tie_terms / (N * (N * N - 1.0)) if N > 1.0 else np.zeros(n_peaks)
+                valid = (~has_nan) & (denom_tie > 0.0)
+                if valid.any():
+                    ssbn = ((rank_sums[:, valid] ** 2) / counts[:, None]).sum(axis=0)
+                    H = ((12.0 / (N * (N + 1.0))) * ssbn - 3.0 * (N + 1.0)) / denom_tie[valid]
+                    p = chi2.sf(H, G - 1)
+                    stat[valid] = np.where(np.isfinite(H), H, 0.0)
+                    pval[valid] = np.where(np.isfinite(p), p, 1.0)
+    else:
+        stat = np.empty(n_peaks); pval = np.empty(n_peaks); topr = np.empty(n_peaks, dtype=int)
+        for j in range(n_peaks):
+            vals = _vals(j)
+            try:
+                s, p = _test(*vals)
+            except ValueError:                   # identical values / empty group -> no variation
+                s, p = 0.0, 1.0
+            stat[j] = s if np.isfinite(s) else 0.0
+            pval[j] = p if np.isfinite(p) else 1.0
+            means = [v.mean() if len(v) else -np.inf for v in vals]
+            topr[j] = uniq[int(np.argmax(means))]
     if names is not None:                        # readable group name, not the raw cluster id
         names = list(names)
         top_col = [names[int(t)] if 0 <= int(t) < len(names) else f"region {int(t)}"
