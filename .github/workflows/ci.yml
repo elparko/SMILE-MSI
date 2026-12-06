@@ -6,6 +6,18 @@ on:
   pull_request:
 
 jobs:
+  invariants:
+    name: repo invariants (AST/hygiene)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: pytest tests/test_repo_invariants.py -q
+
   test:
     name: engine (core)
     runs-on: ubuntu-latest
